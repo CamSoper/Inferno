@@ -51,6 +51,8 @@ namespace Inferno.Api.Services
         long? _cookingSince;
         int _absoluteOverTempTicks;
         long? _overSetPointSince;
+        int? _lastOverSetPointLimit;
+        long? _limitDroppedAt;
         readonly Queue<(long Timestamp, bool AugerOn, double Grill)> _runawayWindow = new();
         /// <summary>
         /// Grill temperature at which the fire was first declared started, captured
@@ -129,6 +131,7 @@ namespace Inferno.Api.Services
                 _cookingSince = null;
                 _absoluteOverTempTicks = 0;
                 _overSetPointSince = null;
+                _limitDroppedAt = null;
                 _runawayWindow.Clear();
                 _lidMonitor.Reset();
             }
@@ -222,6 +225,7 @@ namespace Inferno.Api.Services
                 _cookingSince = null;
                 _absoluteOverTempTicks = 0;
                 _overSetPointSince = null;
+                _limitDroppedAt = null;
                 _runawayWindow.Clear();
                 return;
             }
@@ -434,7 +438,25 @@ namespace Inferno.Api.Services
             }
 
             int limit = OverSetPointLimit(_smoker.SetPoint);
-            if (grill > limit)
+            if (_lastOverSetPointLimit is { } previous && limit < previous)
+            {
+                // The setpoint just came down under a hot grill (Sear -> Hold 225).
+                // Being over the new limit is expected until it cools.
+                _limitDroppedAt = now;
+            }
+            _lastOverSetPointLimit = limit;
+
+            if (grill <= limit)
+            {
+                _limitDroppedAt = null;
+                _overSetPointSince = null;
+            }
+            else if (_limitDroppedAt is { } dropped &&
+                     _timeProvider.GetElapsedTime(dropped) < SmokerTuning.OverSetPointCooldownGrace)
+            {
+                _overSetPointSince = null;
+            }
+            else
             {
                 _overSetPointSince ??= now;
                 if (_timeProvider.GetElapsedTime(_overSetPointSince.Value) >= SmokerTuning.OverSetPointDuration)
@@ -443,10 +465,6 @@ namespace Inferno.Api.Services
                         limit, SmokerTuning.OverSetPointDuration.TotalMinutes, _smoker.SetPoint);
                     return true;
                 }
-            }
-            else
-            {
-                _overSetPointSince = null;
             }
             return false;
         }

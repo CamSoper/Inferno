@@ -401,13 +401,23 @@ public class SmokerTests
     }
 
     [Fact]
-    public async Task Startup_NoReading_WaitsThenAssumesCold()
+    public async Task Startup_NoReading_KeepsBlowerOnThroughABlindCooldown()
     {
         using var rig = new Rig(grill: double.NaN);
-        rig.Blower.On(); // e.g. left on by the previous process
+        Assert.True(rig.Blower.IsOn); // on from construction: don't know yet
+        await rig.RunFor(TimeSpan.FromMinutes(5), tickFireMinder: false);
+        Assert.True(rig.Blower.IsOn); // a dead sensor proves nothing about the pot
+        await rig.RunFor(SmokerTuning.BlindCooldown, tickFireMinder: false);
+        Assert.Equal(SmokerMode.Ready, rig.Smoker.Mode);
+        Assert.False(rig.Blower.IsOn);
+    }
+
+    [Fact]
+    public async Task Startup_ColdGrill_TurnsBlowerOffRightAway()
+    {
+        using var rig = new Rig(grill: 70);
+        Assert.True(rig.Blower.IsOn);
         await rig.Step();
-        Assert.True(rig.Blower.IsOn); // undecided: leave it
-        await rig.RunFor(TimeSpan.FromSeconds(12), tickFireMinder: false);
         Assert.Equal(SmokerMode.Ready, rig.Smoker.Mode);
         Assert.False(rig.Blower.IsOn);
     }
@@ -469,8 +479,25 @@ public class SmokerTests
         Assert.False(rig.Smoker.SetMode(SmokerMode.Ready));
         Assert.Equal(SmokerMode.Shutdown, rig.Smoker.Mode);
 
+        // A cold-day chamber can read cool while the pot still smolders: the
+        // minimum blower run applies too.
         rig.Rtd.GrillTemp = 100;
+        Assert.False(rig.Smoker.SetMode(SmokerMode.Ready));
+        rig.Clock.Advance(SmokerTuning.ShutdownMinimum);
         Assert.True(rig.Smoker.SetMode(SmokerMode.Ready));
+    }
+
+    [Fact]
+    public void Ready_FromError_NeedsMinimumBlowerRunEvenWhenCool()
+    {
+        using var rig = new Rig();
+        rig.Establish(SmokerMode.Smoke);
+        Assert.True(rig.Smoker.SetMode(SmokerMode.Error));
+        rig.Rtd.GrillTemp = 100;
+        Assert.False(rig.Smoker.SetMode(SmokerMode.Ready));
+        rig.Clock.Advance(SmokerTuning.ShutdownMinimum);
+        Assert.True(rig.Smoker.SetMode(SmokerMode.Ready));
+        Assert.Equal(FaultReason.None, rig.Smoker.Fault);
     }
 
     [Fact]
@@ -656,6 +683,7 @@ public class SmokerTests
         rig.Establish(SmokerMode.Smoke);
         rig.Rtd.GrillTemp = 100;
         Assert.True(rig.Smoker.SetMode(SmokerMode.Shutdown));
+        rig.Clock.Advance(SmokerTuning.ShutdownMinimum);
         Assert.True(rig.Smoker.SetMode(SmokerMode.Ready));
         Assert.True(rig.Smoker.SetMode(SmokerMode.Smoke));
         Assert.False(rig.Fire.IsFireStarted);
@@ -676,7 +704,7 @@ public class SmokerTests
         // Real time passes; the fake clock doesn't. A spinning loop would rack up
         // thousands of writes; a backed-off one makes one.
         await Task.Delay(300);
-        Assert.InRange(display.Writes, 0, 2);
+        Assert.InRange(display.Writes, 1, 2);
     }
 
     // ---- INF-19: concurrent mode changes don't corrupt state ----

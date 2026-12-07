@@ -30,7 +30,7 @@ A `v*` tag runs `.github/workflows/deploy.yml`: the test suite, then a Pulumi De
 - copies each build to `/opt/inferno/releases/<svc>-<hash>` and swaps the `/opt/inferno/<svc>` symlink atomically, keeping the previous release for rollback;
 - writes `gpio=21,22,23=op,dh` to `config.txt` so the relays boot OFF before .NET starts, plus SD-card hardening (no swap, `noatime`, tmpfs `/tmp`, persistent journal).
 
-**Don't deploy mid-cook.** The API restart waits while `/api/mode` reports Smoke, Hold, Sear, Shutdown or Error, polling every 30 s for up to `deployGuardMaxWaitMinutes` (default 60), then **fails** the deployment rather than cutting off a cook. If the API doesn't answer, the deploy goes ahead. Bump `deployToken` in the ESC environment to force a full reprovision (a fresh SD card).
+**Don't deploy mid-cook.** The API restart waits while `/api/mode` reports Smoke, Hold, Sear, Shutdown or Error, polling every 30 s for up to `deployGuardMaxWaitMinutes` (default 60), then **fails** the deployment rather than cutting off a cook. A stopped API skips the wait; a running one that misses 3 polls in a row is treated as wedged and restarted (safe: a restart on a hot grill goes to Shutdown). Unit files are written by that same step, after the guard, so a new unit never goes live under the old build. Bump `deployToken` in the ESC environment to force a full reprovision (a fresh SD card).
 
 ## Architecture
 
@@ -67,10 +67,10 @@ All under `/api/`: `status` (GET), `mode` (GET/POST), `temps` (GET), `setpoint` 
 
 ### Safety model (INF-1, 2, 3, 5)
 
-- **Error is sticky.** It is entered by FireMinder (igniter timeout, fire out, reignition limit, grill sensor missing or stuck, over-temperature, runaway feed) or by hand, and records a `FaultReason` (shown on the LCD and published to HA's Fault sensor). Error turns the auger and igniter off and the blower on; only a move to Ready clears it, and only once the grill is below 150 F (or, with no reading, after a 30-minute blind cooldown).
-- **Cutoffs:** grill at 550 F for 10 ticks, or more than 100 F over setpoint (floor 325 F) for 5 minutes; Hold at 90%+ duty for 15 minutes without a 5 F rise (runaway, Hold below 400 F only); igniter on for 20 minutes total; more than 3 relights per cook. All constants live in `Inferno.Common/Tuning/SmokerTuning.cs`, shared with the bridge's HA limits.
+- **Error is sticky.** It is entered by FireMinder (igniter timeout, fire out, reignition limit, grill sensor missing or stuck, over-temperature, runaway feed) or by hand, and records a `FaultReason` (shown on the LCD and published to HA's Fault sensor). Error turns the auger and igniter off and the blower on; only a move to Ready clears it, and only after the blower has run 10 minutes AND the grill is below 150 F (or, with no reading, after a 30-minute blind cooldown). The same rule gates Ready from Shutdown.
+- **Cutoffs:** grill at 550 F for 10 ticks, or more than 100 F over setpoint (floor 325 F) for 5 minutes (after a setpoint drop, e.g. Sear to Hold 225, the grill gets 20 minutes to come under the new limit first); Hold at 90%+ duty for 15 minutes without a 5 F rise (runaway, Hold below 400 F only); igniter on for 20 minutes total; more than 3 relights per cook. All constants live in `Inferno.Common/Tuning/SmokerTuning.cs`, shared with the bridge's HA limits.
 - **Shutdown** runs the blower at least 10 minutes and until the grill is below 150 F, then goes to Ready; still hot after 30 minutes is a `CooldownTimeout` Error.
-- **The blower outlives the app.** If the API stops while the blower is on or the grill is hot, it leaves the blower pin driven on instead of releasing GPIO, and on startup a hot grill sends Ready straight to Shutdown.
+- **The blower outlives the app.** If the API stops while the blower is on or the grill is hot, it leaves the blower pin driven on instead of releasing GPIO. The `Blower` relay opens ON at startup and stays on until a reading shows a cold grill (a hot one sends Ready straight to Shutdown; no reading at all keeps it on for the 30-minute blind cooldown).
 
 ### P-Value System
 

@@ -134,11 +134,14 @@ return await Deployment.RunAsync(() =>
     // high (= off, the relays are active-low) from power-on, before Linux or the
     // API runs (INF-11). Idempotent. A fresh Pi needs ONE reboot after this.
     var enableInterfacesScript =
-        "sudo raspi-config nonint do_i2c 0 && sudo raspi-config nonint do_spi 0 && " +
+        "set -e; " +
+        "sudo raspi-config nonint do_i2c 0; sudo raspi-config nonint do_spi 0; " +
         "CFG=/boot/firmware/config.txt; [ -f \"$CFG\" ] || CFG=/boot/config.txt; " +
-        "grep -qxF 'gpio=21,22,23=op,dh' \"$CFG\" || " +
-        "{ echo '# Inferno: relays (blower 21, auger 22, igniter 23) off from power-on' | sudo tee -a \"$CFG\" > /dev/null && " +
-        "echo 'gpio=21,22,23=op,dh' | sudo tee -a \"$CFG\" > /dev/null && echo 'relay pins pinned in config.txt -- REBOOT to apply'; } && " +
+        // [all] first: config.txt sections are sticky, so a line appended after a
+        // [pi4] (or similar) section would silently not apply to this Pi.
+        "if ! grep -qxF 'gpio=21,22,23=op,dh' \"$CFG\"; then " +
+        "printf '\\n[all]\\n# Inferno: relays (blower 21, auger 22, igniter 23) off from power-on\\ngpio=21,22,23=op,dh\\n' | sudo tee -a \"$CFG\" > /dev/null; " +
+        "echo 'relay pins pinned in config.txt -- REBOOT to apply'; fi; " +
         "if [ ! -e /dev/i2c-1 ] || [ ! -e /dev/spidev0.0 ]; then " +
         "echo 'i2c/spi enabled -- REBOOT REQUIRED for device nodes to appear'; " +
         "else echo 'i2c/spi enabled and device nodes present'; fi";
@@ -177,8 +180,9 @@ return await Deployment.RunAsync(() =>
     // Step 0e: The unprivileged service user, with only the hardware groups it
     // needs (INF-28), and the app root the deploy user writes releases into.
     var serviceUserScript =
+        "set -e; " +
         $"id -u {serviceUser} >/dev/null 2>&1 || sudo useradd --system --no-create-home --shell /usr/sbin/nologin {serviceUser}; " +
-        $"for g in gpio spi i2c video; do getent group $g >/dev/null && sudo usermod -aG $g {serviceUser}; done; " +
+        $"for g in gpio spi i2c video; do if getent group $g >/dev/null; then sudo usermod -aG $g {serviceUser}; fi; done; " +
         $"sudo install -d -o {piUser} -g {piUser} -m 0755 {appRoot} {appRoot}/releases && " +
         $"echo \"service user: $(id {serviceUser})\"";
     var createServiceUser = new RemoteCommand("service-user", new Pulumi.Command.Remote.CommandArgs
@@ -192,7 +196,7 @@ return await Deployment.RunAsync(() =>
     // starts. The content goes over stdin, so it's never on a command line, in a
     // log, or in the unit file (INF-15).
     var mqttEnv = Output.Tuple(mqttPassword, Output.Create(mqttBrokerAddress), Output.Create(mqttUsername))
-        .Apply(t => $"MQTT_BROKER_ADDRESS={t.Item2}\nMQTT_USERNAME={t.Item3}\nMQTT_PASSWORD={t.Item1}\n");
+        .Apply(t => $"MQTT_BROKER_ADDRESS={Scripts.EnvQuote(t.Item2)}\nMQTT_USERNAME={Scripts.EnvQuote(t.Item3)}\nMQTT_PASSWORD={Scripts.EnvQuote(t.Item1)}\n");
     var mqttEnvHash = mqttEnv.Apply(Scripts.Sha256);
     var writeMqttEnv = new RemoteCommand("mqtt-env", new Pulumi.Command.Remote.CommandArgs
     {
@@ -239,8 +243,17 @@ return await Deployment.RunAsync(() =>
     foreach (var svc in services)
     {
         var release = $"{svc}-{sourceHashes[svc][..12].ToLowerInvariant()}";
-        // CopyToRemote puts the source directory (publish/<svc>) inside RemotePath.
-        releaseDirs[svc] = $"{appRoot}/releases/{release}/{svc}";
+        // CopyToRemote copies the source directory INTO RemotePath only when
+        // RemotePath already exists (otherwise it becomes RemotePath), so create it
+        // first: the build always lands in releases/<release>/<svc>. Activate
+        // checks for the dll and also accepts the flat layout, just in case.
+        releaseDirs[svc] = $"{appRoot}/releases/{release}";
+        var makeReleaseDir = new RemoteCommand($"release-dir-{svc}", new Pulumi.Command.Remote.CommandArgs
+        {
+            Connection = conn,
+            Create = $"install -d -m 0755 {appRoot}/releases/{release}",
+            Triggers = new[] { sourceHashes[svc], targetId },
+        }, new CustomResourceOptions { DependsOn = { createServiceUser } });
         copyOps[svc] = new CopyToRemote($"copy-{svc}", new CopyToRemoteArgs
         {
             Connection = conn,
@@ -251,7 +264,7 @@ return await Deployment.RunAsync(() =>
             Triggers = new object[] { targetId },
         }, new CustomResourceOptions
         {
-            DependsOn = { publishOps[svc], installDotnet, enableInterfaces, createServiceUser },
+            DependsOn = { publishOps[svc], installDotnet, enableInterfaces, createServiceUser, makeReleaseDir },
         });
     }
 
@@ -289,7 +302,10 @@ return await Deployment.RunAsync(() =>
             "WantedBy=multi-user.target\n";
     }
 
-    // Step 3: Install/update systemd unit files (runs once, updates when unit content changes)
+    // Step 3: The systemd units. They're installed by the activation step below,
+    // after the deploy guard, so a unit pointing at the new layout never goes live
+    // while the old build is still the one running (a crash-restart mid-wait would
+    // otherwise start a service that isn't there yet).
     var unitFiles = new Dictionary<string, string>();
     foreach (var svc in serviceUnits)
     {
@@ -308,22 +324,6 @@ return await Deployment.RunAsync(() =>
         unitFiles[svc] = BuildServiceUnit(svc.ToUpper(), workDir, dllPath, afterService, extra);
     }
 
-    var installUnits = new List<string>();
-    foreach (var svc in serviceUnits)
-    {
-        var escapedUnit = unitFiles[svc].Replace("'", "'\\''");
-        installUnits.Add($"printf '%s' '{escapedUnit}' | sudo tee /etc/systemd/system/inferno-{svc}.service > /dev/null");
-    }
-    installUnits.Add("sudo systemctl daemon-reload");
-
-    var setupServices = new RemoteCommand("setup-services", new Pulumi.Command.Remote.CommandArgs
-    {
-        Connection = conn,
-        Create = string.Join(" && ", installUnits),
-        // Re-run when unit file content changes or the target host changes.
-        Triggers = unitFiles.Values.Append(targetId).ToArray(),
-    }, new CustomResourceOptions { DependsOn = { configureSshEnv, createServiceUser, writeMqttEnv } });
-
     // Step 4: Switch each service to its new release and restart it. The API's
     // switch waits for the smoker to be idle first (INF-5): a restart mid-cook used
     // to kill the blower on a lit firepot. The switch itself is an atomic symlink
@@ -332,11 +332,12 @@ return await Deployment.RunAsync(() =>
     foreach (var svc in services)
     {
         bool isUnit = serviceUnits.Contains(svc);
-        var script = Scripts.Activate(appRoot, svc, releaseDirs[svc],
+        var script = Scripts.Activate(appRoot, svc, releaseDirs[svc], $"{projectMap[svc]}.dll",
             restartUnit: isUnit ? $"inferno-{svc}" : null,
+            unitContent: isUnit ? unitFiles[svc] : null,
             guardMinutes: svc == "api" ? guardMaxWaitMinutes : 0);
 
-        var deps = new List<Resource> { copyOps[svc], setupServices };
+        var deps = new List<Resource> { copyOps[svc], createServiceUser };
         if (svc == "mqtt") deps.Add(writeMqttEnv);
 
         new RemoteCommand(isUnit ? $"restart-{svc}" : $"activate-{svc}", new Pulumi.Command.Remote.CommandArgs
@@ -416,37 +417,61 @@ static class Scripts
         $"rm -rf ../publish/{svc} && " +
         $"$DOTNET publish ../{project} -c Release -r {rid} --self-contained false -o ../publish/{svc}";
 
+    /// <summary>Quotes a value for a systemd EnvironmentFile (double quotes, backslash escapes).</summary>
+    public static string EnvQuote(string value)
+    {
+        if (value.Contains('\n') || value.Contains('\r'))
+        {
+            throw new ArgumentException("MQTT settings can't contain line breaks.");
+        }
+        return "\"" + value.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("$", "\\$") + "\"";
+    }
+
     /// <summary>
-    /// Points <c>appRoot/svc</c> at <paramref name="releaseDir"/> and restarts the
-    /// unit. With a guard, first waits for the smoker to be idle; if it never is,
-    /// fails the deploy rather than restart under a fire.
+    /// Points <c>appRoot/svc</c> at the build in <paramref name="releaseBase"/>,
+    /// installs the unit and restarts it. With a guard, first waits for the smoker
+    /// to be idle; if it never is, fails the deploy rather than restart under a fire.
     /// </summary>
-    public static string Activate(string appRoot, string svc, string releaseDir, string? restartUnit, int guardMinutes)
+    public static string Activate(string appRoot, string svc, string releaseBase, string dllName,
+        string? restartUnit, string? unitContent, int guardMinutes)
     {
         var sb = new StringBuilder("set -e; ");
         if (guardMinutes > 0)
         {
+            // An API that doesn't answer while its unit is active is treated as busy
+            // for a few polls (a loaded Pi 3 can miss a 3 s timeout mid-cook), then
+            // as wedged: restarting a wedged API is safe, since a restart on a hot
+            // grill goes straight to Shutdown. Only a stopped API skips the wait.
             sb.Append(
-                $"DEADLINE=$(( $(date +%s) + {guardMinutes} * 60 )); " +
+                $"DEADLINE=$(( $(date +%s) + {guardMinutes} * 60 )); MISSES=0; " +
                 "while :; do " +
-                "MODE=$(curl -fsS --max-time 3 http://127.0.0.1:5000/api/mode 2>/dev/null | tr -d '\"' || true); " +
-                "case \"$MODE\" in Smoke|Hold|Sear|Shutdown|Error) ;; *) break;; esac; " +
+                "if MODE=$(curl -fsS --max-time 5 http://127.0.0.1:5000/api/mode 2>/dev/null); then MODE=$(printf '%s' \"$MODE\" | tr -d '\"'); MISSES=0; " +
+                "elif systemctl is-active --quiet inferno-api; then MISSES=$((MISSES+1)); MODE=unanswered; " +
+                "if [ $MISSES -ge 3 ]; then echo 'deploy guard: API active but not answering after 3 polls; restarting it'; break; fi; " +
+                "else echo 'deploy guard: API not running; going ahead'; break; fi; " +
+                "case \"$MODE\" in Smoke|Hold|Sear|Shutdown|Error|unanswered) ;; *) break;; esac; " +
                 "if [ $(date +%s) -ge $DEADLINE ]; then " +
                 $"echo \"deploy guard: smoker still in $MODE after {guardMinutes} min; not restarting the API\" >&2; exit 1; fi; " +
                 "echo \"deploy guard: smoker is in $MODE; waiting\"; sleep 30; " +
                 "done; ");
         }
         sb.Append(
-            $"test -d {releaseDir}; sync; " +
-            $"ln -sfn {releaseDir} {appRoot}/{svc}.next && mv -Tf {appRoot}/{svc}.next {appRoot}/{svc} && sync; ");
-        if (restartUnit is not null)
+            $"if [ -f {releaseBase}/{svc}/{dllName} ]; then TARGET={releaseBase}/{svc}; " +
+            $"elif [ -f {releaseBase}/{dllName} ]; then TARGET={releaseBase}; " +
+            $"else echo 'no {dllName} under {releaseBase}' >&2; exit 1; fi; sync; " +
+            $"ln -sfn \"$TARGET\" {appRoot}/{svc}.next && mv -Tf {appRoot}/{svc}.next {appRoot}/{svc} && sync; ");
+        if (restartUnit is not null && unitContent is not null)
         {
-            sb.Append($"sudo systemctl enable {restartUnit} && sudo systemctl restart {restartUnit}; ");
+            var escapedUnit = unitContent.Replace("'", "'\\''");
+            sb.Append(
+                $"printf '%s' '{escapedUnit}' | sudo tee /etc/systemd/system/{restartUnit}.service > /dev/null; " +
+                $"sudo systemctl daemon-reload; sudo systemctl enable {restartUnit}; sudo systemctl restart {restartUnit}; ");
         }
         // Keep the live release and the one before it.
         sb.Append(
+            $"LIVE=$(readlink -f {appRoot}/{svc}); " +
             $"cd {appRoot}/releases && ls -1dt {svc}-*/ 2>/dev/null | tail -n +3 | " +
-            $"while read d; do [ \"$(readlink -f {appRoot}/{svc})\" = \"$(readlink -f \"$d\")/{svc}\" ] || rm -rf \"$d\"; done; " +
+            "while read d; do D=$(readlink -f \"$d\"); case \"$LIVE/\" in \"$D\"/*) ;; *) rm -rf \"$D\";; esac; done; " +
             $"echo \"{svc} -> $(readlink {appRoot}/{svc})\"");
         return sb.ToString();
     }

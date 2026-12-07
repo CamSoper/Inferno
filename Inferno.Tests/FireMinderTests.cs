@@ -630,6 +630,72 @@ public class FireMinderTests
         Assert.Equal(trips, smoker.Mode == SmokerMode.Error);
     }
 
+    [Fact]
+    public void SetpointDrop_GivesTheGrillTimeToCool()
+    {
+        // Sear at 450, then Hold 225: the new limit is 325 and a closed grill can't
+        // shed 125F in five minutes. That's not an over-temperature.
+        var (fm, smoker, igniter, clock) = EstablishedFire();
+        smoker.Mode = SmokerMode.Sear;
+        smoker.SetPoint = 400;
+        SetGrill(smoker, 450);
+        fm.Tick();
+
+        smoker.Mode = SmokerMode.Hold;
+        smoker.SetPoint = 225;
+        for (int i = 0; i < 15; i++)
+        {
+            clock.Advance(TimeSpan.FromMinutes(1));
+            SetGrill(smoker, 450 - 8 * (i + 1)); // 8F a minute: under 325 at ~16 min
+            fm.Tick();
+        }
+        Assert.NotEqual(SmokerMode.Error, smoker.Mode);
+    }
+
+    [Fact]
+    public void SetpointDrop_StillTripsIfItNeverCools()
+    {
+        var (fm, smoker, igniter, clock) = EstablishedFire();
+        smoker.Mode = SmokerMode.Sear;
+        smoker.SetPoint = 400;
+        SetGrill(smoker, 450);
+        fm.Tick();
+
+        smoker.Mode = SmokerMode.Hold;
+        smoker.SetPoint = 225;
+        var giveUp = SmokerTuning.OverSetPointCooldownGrace + SmokerTuning.OverSetPointDuration + TimeSpan.FromMinutes(1);
+        for (var t = TimeSpan.Zero; t < giveUp && smoker.Mode != SmokerMode.Error; t += TimeSpan.FromSeconds(30))
+        {
+            clock.Advance(TimeSpan.FromSeconds(30));
+            fm.Tick();
+        }
+        Assert.Equal(SmokerMode.Error, smoker.Mode);
+        Assert.Equal(FaultReason.OverTemperature, smoker.LastFault);
+    }
+
+    [Fact]
+    public void SetpointDrop_OnceCooled_TheNormalClockApplies()
+    {
+        var (fm, smoker, igniter, clock) = EstablishedFire();
+        smoker.Mode = SmokerMode.Sear;
+        smoker.SetPoint = 400;
+        SetGrill(smoker, 450);
+        fm.Tick();
+        smoker.Mode = SmokerMode.Hold;
+        smoker.SetPoint = 225;
+        fm.Tick();
+
+        SetGrill(smoker, 300); // under the new 325 limit: grace over
+        clock.Advance(TimeSpan.FromMinutes(1));
+        fm.Tick();
+
+        SetGrill(smoker, 330); // climbs back over: five minutes, not twenty-five
+        fm.Tick();
+        clock.Advance(SmokerTuning.OverSetPointDuration + TimeSpan.FromSeconds(1));
+        fm.Tick();
+        Assert.Equal(SmokerMode.Error, smoker.Mode);
+    }
+
     private static (FireMinder fm, FakeSmoker smoker, FakeRelay auger, FakeTimeProvider clock) EstablishedHoldWithAuger(int setPoint = 225)
     {
         var smoker = new FakeSmoker { Mode = SmokerMode.Hold, SetPoint = setPoint };

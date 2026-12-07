@@ -58,11 +58,13 @@ public class DiscoveryTests
     }
 
     [Fact]
-    public void ModeSelect_DoesNotOfferError()
+    public void ModeSelect_OffersEveryPublishedMode()
     {
+        // HA's MQTT select rejects a state that isn't one of its options, and the
+        // bridge publishes "Error" on the mode state topic during a fault.
         var options = Config("homeassistant/select/inferno/mode/config").GetProperty("options")
             .EnumerateArray().Select(e => e.GetString()).ToArray();
-        Assert.DoesNotContain("Error", options);
+        Assert.Equal(Enum.GetNames<Inferno.Common.Models.SmokerMode>(), options);
         Assert.Contains("Hold", options);
         Assert.Contains("Shutdown", options);
     }

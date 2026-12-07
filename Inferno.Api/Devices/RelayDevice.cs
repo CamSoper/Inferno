@@ -15,16 +15,16 @@ namespace Inferno.Api.Devices
 
         public bool IsOn => _gpio.IsPinOpen(_pin) && _gpio.Read(_pin) == PinValue.Low;
 
-        protected RelayDevice(GpioController gpio, int pin, string description, ILogger? logger)
+        protected RelayDevice(GpioController gpio, int pin, string description, ILogger? logger, bool startOn = false)
         {
             _gpio = gpio;
             _pin = pin;
             _relayDescription = description;
             _logger = logger ?? NullLogger.Instance;
 
-            // Open straight into High (off). Opening as an output and then writing
-            // High left a window where the pin could drive Low (INF-11).
-            _gpio.OpenPin(_pin, PinMode.Output, PinValue.High);
+            // Open straight into the starting level. Opening as an output and then
+            // writing it left a window where the pin could drive the other way (INF-11).
+            _gpio.OpenPin(_pin, PinMode.Output, startOn ? PinValue.Low : PinValue.High);
         }
 
         public void On()
@@ -74,8 +74,13 @@ namespace Inferno.Api.Devices
     public class Auger(GpioController gpio, int pin, ILogger<Auger>? logger = null)
         : RelayDevice(gpio, pin, "Auger", logger);
 
+    /// <summary>
+    /// Starts ON: if the last process stopped on a hot grill it left the blower
+    /// running, and opening into off would stop it before the smoker's startup
+    /// check knows whether the grill is hot. Ready turns it off once it's sure.
+    /// </summary>
     public class Blower(GpioController gpio, int pin, ILogger<Blower>? logger = null)
-        : RelayDevice(gpio, pin, "Blower", logger);
+        : RelayDevice(gpio, pin, "Blower", logger, startOn: true);
 
     public class Igniter(GpioController gpio, int pin, ILogger<Igniter>? logger = null)
         : RelayDevice(gpio, pin, "Igniter", logger);

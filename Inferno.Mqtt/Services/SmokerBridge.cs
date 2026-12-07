@@ -315,9 +315,11 @@ namespace Inferno.Mqtt.Services
             });
 
             // Control entities
-            // Error is a state the controller enters on a fault, not something to pick
-            // from a dropdown (INF-30). Manual Error still works over the API.
-            var modes = Enum.GetNames<SmokerMode>().Where(m => m != nameof(SmokerMode.Error)).ToArray();
+            // Error stays in the options on purpose. INF-30 proposed dropping it, but
+            // HA's MQTT select rejects any state not in its options, so during a fault
+            // the select would keep showing the old mode. Picking it is the manual
+            // emergency stop (recorded as FaultReason.Manual), which is worth having.
+            var modes = Enum.GetNames<SmokerMode>();
             add("select", "mode", new Dictionary<string, object>
             {
                 ["name"] = "Mode",

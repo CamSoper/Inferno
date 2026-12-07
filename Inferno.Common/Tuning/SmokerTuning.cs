@@ -119,6 +119,12 @@ namespace Inferno.Common.Tuning
         /// <summary>...for this long, is an Error.</summary>
         public static readonly TimeSpan OverSetPointDuration = TimeSpan.FromMinutes(5);
         /// <summary>
+        /// After the limit drops (Sear to Hold 225, a big setpoint cut) the grill gets
+        /// this long to come down under the new limit before the over-setpoint clock
+        /// starts. The 550 F absolute limit still applies throughout.
+        /// </summary>
+        public static readonly TimeSpan OverSetPointCooldownGrace = TimeSpan.FromMinutes(20);
+        /// <summary>
         /// Plausibility: the auger has run at least this share of the time...
         /// </summary>
         public const double RunawayDutyThreshold = 0.9;

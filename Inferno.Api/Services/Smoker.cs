@@ -50,7 +50,7 @@ namespace Inferno.Api.Services
         int _pValue;
 
         // Per-mode token: cancelled by SetMode to interrupt the running mode's delay.
-        // Guarded by _ctsLock so SetMode's Cancel() can never race ModeLoop's Dispose().
+        // Swapped under _ctsLock; ChangeMode cancels a copy of the reference outside it.
         CancellationTokenSource _cts = null!;
         readonly object _ctsLock = new();
         // Cancelled once, on Dispose, to stop every background loop for a clean shutdown.
@@ -65,7 +65,6 @@ namespace Inferno.Api.Services
         // we came back from a crash or deploy on a lit firepot (INF-5).
         bool _startupCheckPending = true;
         readonly long _startedTimestamp;
-        static readonly TimeSpan StartupCheckTimeout = TimeSpan.FromSeconds(10);
 
         Task _modeLoopTask;
         Task _preheatLoopTask;
@@ -100,6 +99,10 @@ namespace Inferno.Api.Services
             _lastModeChangeTimestamp = _timeProvider.GetTimestamp();
             _startedTimestamp = _lastModeChangeTimestamp;
             PValue = SmokerTuning.DefaultPValue;
+
+            // Until the startup check knows the grill is cold, run the blower: a
+            // restart on a lit pot must not stop it (the real Blower also opens on).
+            _blower.On();
 
             _pid = new SmokerPid(SmokerTuning.PidProportionalBand, SmokerTuning.PidIntegralTime, SmokerTuning.PidDerivativeTime,
                 _timeProvider, loggerFactory.CreateLogger<SmokerPid>());
@@ -206,15 +209,28 @@ namespace Inferno.Api.Services
 
             if (changed)
             {
-                // Interrupt the running mode's in-flight delay, outside the state lock:
-                // Cancel() can run the mode loop's continuation inline on this thread.
-                // ModeLoop owns disposal of the token (under _ctsLock), so this is safe.
+                // Interrupt the running mode's in-flight delay. Cancel() can run the mode
+                // loop's continuation inline on this thread, and that continuation takes
+                // _stateLock and _ctsLock itself, so it must run with neither held here:
+                // holding _ctsLock across it deadlocked against FireMinder (Tick holds
+                // _stateLock and waits for _ctsLock via SetError). Grab the reference
+                // under the lock, cancel outside it.
+                CancellationTokenSource? cts;
                 lock (_ctsLock)
                 {
-                    if (_cts != null && !_cts.IsCancellationRequested)
+                    cts = _cts;
+                }
+                try
+                {
+                    if (cts != null && !cts.IsCancellationRequested)
                     {
-                        _cts.Cancel();
+                        cts.Cancel();
                     }
+                }
+                catch (ObjectDisposedException)
+                {
+                    // ModeLoop swapped in a fresh token between our read and Cancel();
+                    // its next step reads the new _mode anyway.
                 }
             }
             return true;
@@ -326,8 +342,11 @@ namespace Inferno.Api.Services
         TimeSpan TimeInMode => _timeProvider.GetElapsedTime(_lastModeChangeTimestamp);
 
         /// <summary>
-        /// Cool enough to turn the blower off. With no valid reading there's no way
-        /// to know, so allow it only after a long blind cool-down.
+        /// Cool enough to turn the blower off: the same bar Shutdown sets itself, at
+        /// least the minimum blower run AND a cool chamber. The chamber RTD can drop
+        /// fast on a cold day while the firepot still holds embers, so temperature
+        /// alone isn't enough. With no valid reading there's no way to know, so allow
+        /// it only after a long blind cool-down.
         /// </summary>
         bool IsCoolEnoughForReady()
         {
@@ -336,7 +355,7 @@ namespace Inferno.Api.Services
             {
                 return TimeInMode >= SmokerTuning.BlindCooldown;
             }
-            return grill < SmokerTuning.HotGrillTemp;
+            return TimeInMode >= SmokerTuning.ShutdownMinimum && grill < SmokerTuning.HotGrillTemp;
         }
 
         Task Delay(TimeSpan delay, CancellationToken token) => Task.Delay(delay, _timeProvider, token);
@@ -372,8 +391,9 @@ namespace Inferno.Api.Services
         {
             // Fresh per-mode token, linked to the lifetime token so Dispose() also
             // unblocks the running mode. The previous step's token is disposed
-            // here (its awaits have all completed) under the lock SetMode uses to
-            // cancel, so Cancel() and Dispose() can never race.
+            // here (its awaits have all completed). ChangeMode reads _cts under the
+            // same lock but cancels outside it, and tolerates a token disposed in
+            // between: _mode is read below, after the swap, so the change isn't lost.
             lock (_ctsLock)
             {
                 _cts?.Dispose();
@@ -758,14 +778,18 @@ namespace Inferno.Api.Services
                         return;
                     }
                 }
-                else if (_timeProvider.GetElapsedTime(_startedTimestamp) >= StartupCheckTimeout)
+                else if (_timeProvider.GetElapsedTime(_startedTimestamp) >= SmokerTuning.BlindCooldown)
                 {
-                    _logger.LogWarning("No valid grill reading {Seconds:F0}s after start; assuming a cold grill.", StartupCheckTimeout.TotalSeconds);
+                    // No reading at all: the sensor or ADC is dead, so there's no way
+                    // to know the pot is out. Treat it like a blind cool-down.
+                    _logger.LogWarning("No valid grill reading {Minutes:F0} min after start; assuming the grill has cooled.",
+                        SmokerTuning.BlindCooldown.TotalMinutes);
                     _startupCheckPending = false;
                 }
                 else
                 {
-                    // Leave the blower as it is until we know.
+                    // Keep the blower running until we know.
+                    _blower.On();
                     await IdleTick();
                     return;
                 }
