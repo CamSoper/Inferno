@@ -44,7 +44,6 @@ jobs:
         run: >
           dotnet test Inferno.Tests --no-build --configuration Release
           --collect:"XPlat Code Coverage" --results-directory coverage
-          -- DataCollectionRunSettings.DataCollector.Configuration.Format=cobertura
 
       # Coverage ratchet (INF-26): fail if line coverage of the fire-control code
       # (Inferno.Api) drops below the floor. Raise the floor as tests are added;
