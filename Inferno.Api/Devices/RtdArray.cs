@@ -118,7 +118,9 @@ namespace Inferno.Api.Devices
 
         internal static double CalculateResistanceFromAdc(double adcValue)
         {
-            double rtdV = (adcValue / 1023) * 3.3;
+            // A 10-bit ADC code N means N/1024 of Vref (the MCP3008 datasheet's
+            // transfer function), not N/1023: the old divisor read ~1.3 F low at 400 F (INF-30).
+            double rtdV = (adcValue / 1024) * 3.3;
             return ((3.3 * 1000) - (rtdV * 1000)) / rtdV;
         }
 

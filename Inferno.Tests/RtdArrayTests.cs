@@ -8,8 +8,8 @@ namespace Inferno.Tests;
 public class RtdArrayTests
 {
     [Theory]
-    [InlineData(512, 998.0)]     // Mid-range ADC → ~998Ω
-    [InlineData(1, 1022000.0)]   // Near-zero ADC → very high resistance
+    [InlineData(512, 1000.0)]    // Half scale → exactly the 1000Ω reference
+    [InlineData(1, 1023000.0)]   // Near-zero ADC → very high resistance
     public void CalculateResistanceFromAdc_ReturnsExpectedResistance(int adcValue, double expectedApprox)
     {
         double resistance = RtdArray.CalculateResistanceFromAdc(adcValue);

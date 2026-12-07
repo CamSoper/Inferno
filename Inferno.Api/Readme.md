@@ -1,3 +1,3 @@
 # Inferno.Api
 
-This is the core functionality. It exposes all functionality as an API. I run it on https://localhost:5001 and, until I write UI, control the smoker by connecting to the Pi via SSH and issuing cURL commands.
+The core of the smoker: the mode state machine, PID loop, fire minder and hardware drivers, exposed as a small web API on `http://localhost:5000`. It only listens on the Pi itself; day to day it's driven from Home Assistant through Inferno.Mqtt, or over SSH with Inferno.Cli. See the repo's `CLAUDE.md` for the endpoints and the safety model.

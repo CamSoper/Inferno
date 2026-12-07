@@ -5,7 +5,7 @@ namespace Inferno.Tests;
 public class PreheatMonitorTests
 {
     [Fact]
-    public void Update_And_Reset_Concurrently_DoNotThrow()
+    public async Task Update_And_Reset_Concurrently_DoNotThrow()
     {
         // Update() runs on the preheat loop while Reset() fires from API threads on a
         // mode change. The internal queue isn't concurrent, so hammer both from many
@@ -27,7 +27,7 @@ public class PreheatMonitorTests
         }));
 
         // Should complete without InvalidOperationException ("collection modified").
-        Task.WaitAll(updaters.Concat(resetters).ToArray());
+        await Task.WhenAll(updaters.Concat(resetters));
     }
 
     private static void FeedStableTemps(PreheatMonitor monitor, double temp, int setPoint, int count)

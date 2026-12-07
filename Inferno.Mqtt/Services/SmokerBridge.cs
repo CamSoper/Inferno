@@ -1,6 +1,8 @@
 ﻿using System.Text;
 using System.Text.Json;
 using Inferno.Common.Models;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Inferno.Common.Proxies;
 using Inferno.Common.Tuning;
 using MQTTnet;
@@ -9,7 +11,21 @@ using MQTTnet.Extensions.ManagedClient;
 
 namespace Inferno.Mqtt.Services
 {
-    public sealed class SmokerBridge : IDisposable
+    /// <summary>Broker settings, from MQTT_BROKER_ADDRESS / MQTT_USERNAME / MQTT_PASSWORD.</summary>
+    public sealed record BridgeOptions(string BrokerAddress, string Username, string Password)
+    {
+        public static BridgeOptions FromEnvironment() => new(
+            Environment.GetEnvironmentVariable("MQTT_BROKER_ADDRESS") ?? "localhost",
+            Environment.GetEnvironmentVariable("MQTT_USERNAME") ?? "",
+            Environment.GetEnvironmentVariable("MQTT_PASSWORD") ?? "");
+    }
+
+    /// <summary>
+    /// Bridges the smoker's local HTTP API to MQTT for Home Assistant: publishes
+    /// discovery configs and state, forwards live commands, and ships Pi telemetry.
+    /// Runs as a hosted service; its loops stop when the host stops.
+    /// </summary>
+    public sealed class SmokerBridge : BackgroundService
     {
 
         private const string TOPIC_ROOT = "inferno";
@@ -50,12 +66,11 @@ namespace Inferno.Mqtt.Services
         private static readonly TimeSpan AlertCooldown = TimeSpan.FromMinutes(5);
 
 
-        private readonly string _brokerAddress;
-        private readonly string _brokerUsername;
-        private readonly string _brokerPassword;
+        private readonly BridgeOptions _options;
+        private readonly ILogger<SmokerBridge> _logger;
+        private readonly TimeProvider _time;
 
         private IManagedMqttClient _mqttClient = null!;
-        private Task _stateLoop = null!;
         private SmokerStatus _lastStatus = null!;
         private double _lastGrillTemp = 0;
         private double _lastProbeTemp = 0;
@@ -63,49 +78,49 @@ namespace Inferno.Mqtt.Services
         private readonly SmokerProxy _proxy;
 
         private readonly HealthMonitor _health;
-        private Task _healthLoop = null!;
-        private readonly CancellationTokenSource _stopCts = new();
-        private DateTimeOffset? _lastApiSuccess;
+        // Durations (API down, alert cooldowns) use the monotonic clock: the Pi has
+        // no RTC, so the wall clock can jump when NTP syncs after boot (INF-21).
+        private long? _lastApiSuccess;
         private DateTime? _lastPidTimestamp;
         private bool? _apiAvailablePublished;
-        private readonly Dictionary<string, DateTimeOffset> _lastAlert = new();
+        private readonly Dictionary<string, long> _lastAlert = new();
 
-        private bool disposedValue;
-    
-
-        public SmokerBridge()
+        public SmokerBridge(BridgeOptions options, ILogger<SmokerBridge> logger, TimeProvider? time = null, SmokerProxy? proxy = null)
         {
-            _brokerAddress = Environment.GetEnvironmentVariable("MQTT_BROKER_ADDRESS") ?? "localhost";
-            _brokerUsername = Environment.GetEnvironmentVariable("MQTT_USERNAME") ?? "";
-            _brokerPassword = Environment.GetEnvironmentVariable("MQTT_PASSWORD") ?? "";
+            _options = options;
+            _logger = logger;
+            _time = time ?? TimeProvider.System;
 
-            Console.WriteLine($"Broker Address: {_brokerAddress}");
-            Console.WriteLine($"Broker Username: {_brokerUsername}");
+            _logger.LogInformation("Broker {Address}, user {User}", _options.BrokerAddress, _options.Username);
 
-            _proxy = new SmokerProxy();
-            _health = new HealthMonitor(() => IsApiOk);
+            _proxy = proxy ?? new SmokerProxy();
+            _health = new HealthMonitor(() => IsApiOk, _time);
         }
 
         private bool IsApiOk =>
-            _lastApiSuccess is { } t && DateTimeOffset.Now - t < TimeSpan.FromSeconds(10);
+            _lastApiSuccess is { } t && _time.GetElapsedTime(t) < TimeSpan.FromSeconds(10);
 
-        public static async Task<SmokerBridge> CreateAsync()
+        /// <summary>A clock for UndervoltageTracker that only moves forward.</summary>
+        private DateTimeOffset MonotonicNow => DateTimeOffset.UnixEpoch + TimeSpan.FromSeconds((double)_time.GetTimestamp() / _time.TimestampFrequency);
+
+        protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
-            var smokerBridge = new SmokerBridge();
-            await smokerBridge.InitializeAsync();
-            return smokerBridge;
+            await InitializeAsync();
+            // Await both loops: an exception in either surfaces here (and stops the
+            // host, so systemd restarts us) instead of vanishing (INF-21).
+            await Task.WhenAll(StateLoop(stoppingToken), HealthLoop(stoppingToken));
         }
 
         private async Task InitializeAsync()
         {
-            Console.WriteLine($"{DateTime.Now} Initializing SmokerBridge");
+            _logger.LogInformation("Initializing SmokerBridge");
 
             var mqttFactory = new MqttFactory();
             _mqttClient = mqttFactory.CreateManagedMqttClient();
 
             var mqttClientOptions = new MqttClientOptionsBuilder()
-                .WithTcpServer(_brokerAddress)
-                .WithCredentials(_brokerUsername, _brokerPassword)
+                .WithTcpServer(_options.BrokerAddress)
+                .WithCredentials(_options.Username, _options.Password)
                 // Broker declares us dead after ~1.5x keepalive without traffic.
                 .WithKeepAlivePeriod(TimeSpan.FromSeconds(15))
                 .WithWillTopic(TOPIC_AVAILABILITY)
@@ -120,7 +135,7 @@ namespace Inferno.Mqtt.Services
             // Announce "online" on every (re)connect; the will covers the opposite case.
             _mqttClient.ConnectedAsync += async _ =>
             {
-                Console.WriteLine($"{DateTime.Now} MQTT connected; publishing availability");
+                _logger.LogInformation("MQTT connected; publishing availability");
                 await PublishAsync(TOPIC_AVAILABILITY, ONLINE, retain: true);
                 await ClearRetainedCommandsAsync();
             };
@@ -149,17 +164,28 @@ namespace Inferno.Mqtt.Services
 
             _mqttClient.ApplicationMessageReceivedAsync += ProcessCommand;
 
-            await PublishDiscoveryAsync();
-            await PublishDiagnosticsDiscoveryAsync();
-
-            _stateLoop = StateLoop();
-            _healthLoop = HealthLoop();
+            foreach (var (topic, payload) in DiscoveryMessages())
+            {
+                await PublishAsync(topic, payload, retain: true);
+            }
+            _logger.LogInformation("HA MQTT discovery configs published");
         }
 
-        private async Task PublishDiscoveryAsync()
-        {
-            Console.WriteLine($"{DateTime.Now} Publishing HA MQTT discovery configs");
+        internal delegate void DiscoveryAdd(string component, string objectId, Dictionary<string, object> config, bool needsApi = true);
 
+        /// <summary>Every Home Assistant discovery message, as (topic, payload). Static so tests can pin topics and unique_ids.</summary>
+        internal static List<(string Topic, string Payload)> DiscoveryMessages()
+        {
+            var messages = new List<(string, string)>();
+            void Add(string component, string objectId, Dictionary<string, object> config, bool needsApi = true) =>
+                messages.Add(DiscoveryMessage(component, objectId, config, needsApi));
+            DescribeSmokerEntities(Add);
+            DescribeDiagnosticEntities(Add);
+            return messages;
+        }
+
+        private static void DescribeSmokerEntities(DiscoveryAdd add)
+        {
             var device = new Dictionary<string, object>
             {
                 ["identifiers"] = new[] { "inferno_smoker" },
@@ -169,7 +195,7 @@ namespace Inferno.Mqtt.Services
             };
 
             // Sensor entities
-            await PublishDiscoveryConfigAsync("sensor", "grill_temp", new Dictionary<string, object>
+            add("sensor", "grill_temp", new Dictionary<string, object>
             {
                 ["name"] = "Grill Temperature",
                 ["state_topic"] = GetStateTopic(TOPIC_GRILLTEMP),
@@ -180,7 +206,7 @@ namespace Inferno.Mqtt.Services
                 ["unique_id"] = "inferno_grill_temp",
             });
 
-            await PublishDiscoveryConfigAsync("sensor", "probe_temp", new Dictionary<string, object>
+            add("sensor", "probe_temp", new Dictionary<string, object>
             {
                 ["name"] = "Probe Temperature",
                 ["state_topic"] = GetStateTopic(TOPIC_PROBETEMP),
@@ -191,7 +217,7 @@ namespace Inferno.Mqtt.Services
                 ["unique_id"] = "inferno_probe_temp",
             });
 
-            await PublishDiscoveryConfigAsync("sensor", "set_point_sensor", new Dictionary<string, object>
+            add("sensor", "set_point_sensor", new Dictionary<string, object>
             {
                 ["name"] = "Set Point",
                 ["state_topic"] = GetStateTopic(TOPIC_SETPOINT),
@@ -201,7 +227,7 @@ namespace Inferno.Mqtt.Services
                 ["unique_id"] = "inferno_set_point_sensor",
             });
 
-            await PublishDiscoveryConfigAsync("sensor", "p_value_sensor", new Dictionary<string, object>
+            add("sensor", "p_value_sensor", new Dictionary<string, object>
             {
                 ["name"] = "P-Value",
                 ["state_topic"] = GetStateTopic(TOPIC_PVALUE),
@@ -210,7 +236,7 @@ namespace Inferno.Mqtt.Services
                 ["unique_id"] = "inferno_p_value_sensor",
             });
 
-            await PublishDiscoveryConfigAsync("sensor", "mode_sensor", new Dictionary<string, object>
+            add("sensor", "mode_sensor", new Dictionary<string, object>
             {
                 ["name"] = "Mode",
                 ["state_topic"] = GetStateTopic(TOPIC_MODE),
@@ -221,7 +247,7 @@ namespace Inferno.Mqtt.Services
 
             // Why the smoker is in Error ("None" otherwise). Error is sticky until
             // someone selects Ready on a cool grill, so this says what to look at.
-            await PublishDiscoveryConfigAsync("sensor", "fault", new Dictionary<string, object>
+            add("sensor", "fault", new Dictionary<string, object>
             {
                 ["name"] = "Fault",
                 ["state_topic"] = GetStateTopic(TOPIC_FAULT),
@@ -231,7 +257,7 @@ namespace Inferno.Mqtt.Services
             });
 
             // Binary sensor entities
-            await PublishDiscoveryConfigAsync("binary_sensor", "auger", new Dictionary<string, object>
+            add("binary_sensor", "auger", new Dictionary<string, object>
             {
                 ["name"] = "Auger",
                 ["state_topic"] = GetStateTopic(TOPIC_AUGER),
@@ -242,7 +268,7 @@ namespace Inferno.Mqtt.Services
                 ["unique_id"] = "inferno_auger",
             });
 
-            await PublishDiscoveryConfigAsync("binary_sensor", "blower", new Dictionary<string, object>
+            add("binary_sensor", "blower", new Dictionary<string, object>
             {
                 ["name"] = "Blower",
                 ["state_topic"] = GetStateTopic(TOPIC_BLOWER),
@@ -253,7 +279,7 @@ namespace Inferno.Mqtt.Services
                 ["unique_id"] = "inferno_blower",
             });
 
-            await PublishDiscoveryConfigAsync("binary_sensor", "igniter", new Dictionary<string, object>
+            add("binary_sensor", "igniter", new Dictionary<string, object>
             {
                 ["name"] = "Igniter",
                 ["state_topic"] = GetStateTopic(TOPIC_IGNITER),
@@ -264,9 +290,11 @@ namespace Inferno.Mqtt.Services
                 ["unique_id"] = "inferno_igniter",
             });
 
-            await PublishDiscoveryConfigAsync("binary_sensor", "fire_healthy", new Dictionary<string, object>
+            add("binary_sensor", "fire_healthy", new Dictionary<string, object>
             {
-                ["name"] = "Fire Healthy",
+                // On means a problem (device_class problem), so the name says so (INF-30).
+                // unique_id stays inferno_fire_healthy so HA keeps the entity's history.
+                ["name"] = "Fire Problem",
                 ["state_topic"] = GetStateTopic(TOPIC_FIREHEALTHY),
                 ["payload_on"] = "False",
                 ["payload_off"] = "True",
@@ -275,7 +303,7 @@ namespace Inferno.Mqtt.Services
                 ["unique_id"] = "inferno_fire_healthy",
             });
 
-            await PublishDiscoveryConfigAsync("binary_sensor", "preheated", new Dictionary<string, object>
+            add("binary_sensor", "preheated", new Dictionary<string, object>
             {
                 ["name"] = "Preheated",
                 ["state_topic"] = GetStateTopic(TOPIC_PREHEATED),
@@ -287,8 +315,10 @@ namespace Inferno.Mqtt.Services
             });
 
             // Control entities
-            var modes = Enum.GetNames<SmokerMode>();
-            await PublishDiscoveryConfigAsync("select", "mode", new Dictionary<string, object>
+            // Error is a state the controller enters on a fault, not something to pick
+            // from a dropdown (INF-30). Manual Error still works over the API.
+            var modes = Enum.GetNames<SmokerMode>().Where(m => m != nameof(SmokerMode.Error)).ToArray();
+            add("select", "mode", new Dictionary<string, object>
             {
                 ["name"] = "Mode",
                 ["state_topic"] = GetStateTopic(TOPIC_MODE),
@@ -299,7 +329,7 @@ namespace Inferno.Mqtt.Services
                 ["unique_id"] = "inferno_mode",
             });
 
-            await PublishDiscoveryConfigAsync("number", "set_point", new Dictionary<string, object>
+            add("number", "set_point", new Dictionary<string, object>
             {
                 ["name"] = "Set Point",
                 ["state_topic"] = GetStateTopic(TOPIC_SETPOINT),
@@ -313,7 +343,7 @@ namespace Inferno.Mqtt.Services
                 ["unique_id"] = "inferno_set_point",
             });
 
-            await PublishDiscoveryConfigAsync("number", "p_value", new Dictionary<string, object>
+            add("number", "p_value", new Dictionary<string, object>
             {
                 ["name"] = "P-Value",
                 ["state_topic"] = GetStateTopic(TOPIC_PVALUE),
@@ -327,7 +357,7 @@ namespace Inferno.Mqtt.Services
             });
 
             // PID tuning telemetry (published once per Hold cycle)
-            await PublishDiscoveryConfigAsync("sensor", "auger_duty", new Dictionary<string, object>
+            add("sensor", "auger_duty", new Dictionary<string, object>
             {
                 ["name"] = "Auger Duty",
                 ["state_topic"] = TOPIC_PID,
@@ -340,7 +370,7 @@ namespace Inferno.Mqtt.Services
                 ["unique_id"] = "inferno_auger_duty",
             });
 
-            await PublishDiscoveryConfigAsync("sensor", "pid_error", new Dictionary<string, object>
+            add("sensor", "pid_error", new Dictionary<string, object>
             {
                 ["name"] = "PID Error",
                 ["state_topic"] = TOPIC_PID,
@@ -352,10 +382,9 @@ namespace Inferno.Mqtt.Services
                 ["unique_id"] = "inferno_pid_error",
             });
 
-            Console.WriteLine($"{DateTime.Now} HA MQTT discovery configs published");
         }
 
-        private async Task PublishDiscoveryConfigAsync(string component, string objectId, Dictionary<string, object> config, bool needsApi = true)
+        private static (string Topic, string Payload) DiscoveryMessage(string component, string objectId, Dictionary<string, object> config, bool needsApi)
         {
             // Smoker entities go unavailable if either the bridge or the API is down;
             // diagnostic entities only need the bridge, so they keep reporting while
@@ -374,14 +403,7 @@ namespace Inferno.Mqtt.Services
                 config["availability_mode"] = "all";
             }
 
-            var topic = $"homeassistant/{component}/inferno/{objectId}/config";
-            var payload = JsonSerializer.Serialize(config);
-            var message = new MqttApplicationMessageBuilder()
-                .WithTopic(topic)
-                .WithPayload(payload)
-                .WithRetainFlag()
-                .Build();
-            await _mqttClient.EnqueueAsync(message);
+            return ($"homeassistant/{component}/inferno/{objectId}/config", JsonSerializer.Serialize(config));
         }
 
         private async Task ProcessCommand(MqttApplicationMessageReceivedEventArgs args)
@@ -393,12 +415,12 @@ namespace Inferno.Mqtt.Services
             {
                 if (payload.Length > 0)
                 {
-                    Console.WriteLine($"{DateTime.Now} Ignored retained command on {topic}: {payload}");
+                    _logger.LogInformation("Ignored retained command on {Topic}: {Payload}", topic, payload);
                 }
                 return;
             }
 
-            Console.WriteLine($"{DateTime.Now} Received on {topic}: {payload}");
+            _logger.LogInformation("Received on {Topic}: {Payload}", topic, payload);
 
             try
             {
@@ -409,7 +431,7 @@ namespace Inferno.Mqtt.Services
                 // The API refuses some commands on purpose (403: Ready on a hot grill,
                 // cooking from Error). Log and carry on; an exception escaping here
                 // went unobserved.
-                Console.WriteLine($"{DateTime.Now} Command on {topic} ({payload}) failed: {ex.Message}");
+                _logger.LogError(ex, "Command on {Topic} ({Payload}) failed", topic, payload);
             }
         }
 
@@ -430,7 +452,7 @@ namespace Inferno.Mqtt.Services
                 {
                     return _proxy.SetModeAsync(mode);
                 }
-                Console.WriteLine($"{DateTime.Now} Ignored unknown mode '{payload}'.");
+                _logger.LogWarning("Ignored unknown mode '{Payload}'", payload);
             }
             else if (topic == GetCommandTopic(TOPIC_SETPOINT))
             {
@@ -471,23 +493,23 @@ namespace Inferno.Mqtt.Services
             return $"{TOPIC_ROOT}/{topic}/{TOPIC_STATE}";
         }
 
-        private async Task StateLoop()
+        private async Task StateLoop(CancellationToken ct)
         {
-            Console.WriteLine($"{DateTime.Now} Starting StateLoop");
+            _logger.LogInformation("Starting StateLoop");
 
             int iteration = 0;
             int stateErrors = 0;
 
-            while (true)
+            while (!ct.IsCancellationRequested)
             {
                 try
                 {
                     var status = await _proxy.GetStatusAsync();
-                    _lastApiSuccess = DateTimeOffset.Now;
+                    _lastApiSuccess = _time.GetTimestamp();
                     await PublishPidAsync(status.Pid);
                     if (stateErrors > 0)
                     {
-                        Console.WriteLine($"{DateTime.Now} StateLoop recovered after {stateErrors} failed polls");
+                        _logger.LogInformation("StateLoop recovered after {Count} failed polls", stateErrors);
                         stateErrors = 0;
                     }
                     bool forceUpdate = false;
@@ -583,24 +605,25 @@ namespace Inferno.Mqtt.Services
                     // API can't flood the journal (and the SD card) once a second.
                     if (stateErrors++ == 0)
                     {
-                        Console.WriteLine($"{DateTime.Now} Error in StateLoop: {ex}");
+                        _logger.LogError(ex, "Error in StateLoop");
                     }
                     else if (stateErrors % 60 == 0)
                     {
-                        Console.WriteLine($"{DateTime.Now} StateLoop still failing ({stateErrors} polls): {ex.Message}");
+                        _logger.LogWarning("StateLoop still failing ({Count} polls): {Message}", stateErrors, ex.Message);
                     }
                     iteration = 0;
                 }
                 
-                await Task.Delay(1000);
+                try { await Task.Delay(TimeSpan.FromSeconds(1), _time, ct); }
+                catch (OperationCanceledException) { break; }
             }
         }
 
         // ---- Telemetry ----
 
-        private async Task HealthLoop()
+        private async Task HealthLoop(CancellationToken ct)
         {
-            Console.WriteLine($"{DateTime.Now} Starting HealthLoop");
+            _logger.LogInformation("Starting HealthLoop");
 
             // Boot self-test: one loud alert up front if the Pi came up broken
             // (wiped config.txt, missing SPI/I2C, FAT repair debris).
@@ -615,19 +638,28 @@ namespace Inferno.Mqtt.Services
             bool lastUndervoltage = first.UndervoltageNow == true;
             bool lastThrottled = first.ThrottledNow == true;
 
-            var lastDiag = DateTimeOffset.Now;
-            DateTimeOffset? apiDownSince = null;
+            long lastDiag = _time.GetTimestamp();
+            long? apiDownSince = null;
+            DateTimeOffset apiDownSinceWall = default;
 
-            while (!_stopCts.IsCancellationRequested)
+            while (!ct.IsCancellationRequested)
             {
                 try
                 {
-                    await Task.Delay(ThrottlePollInterval, _stopCts.Token);
+                    await Task.Delay(ThrottlePollInterval, _time, ct);
 
                     await UpdateApiAvailabilityAsync();
 
-                    var now = DateTimeOffset.Now;
-                    apiDownSince = IsApiOk ? null : apiDownSince ?? now;
+                    var now = MonotonicNow;
+                    if (IsApiOk)
+                    {
+                        apiDownSince = null;
+                    }
+                    else if (apiDownSince is null)
+                    {
+                        apiDownSince = _time.GetTimestamp();
+                        apiDownSinceWall = _time.GetLocalNow();
+                    }
 
                     // Throttle flags are cheap to read, so poll them fast. Undervoltage
                     // typically shows up minutes before a brownout reboot, so an edge
@@ -639,11 +671,11 @@ namespace Inferno.Mqtt.Services
                     bool thrNow = throttle?.ThrottledNow == true;
                     bool edge = (uvNow && !lastUndervoltage) || (thrNow && !lastThrottled);
 
-                    if (edge || now - lastDiag >= DiagPublishInterval)
+                    if (edge || _time.GetElapsedTime(lastDiag) >= DiagPublishInterval)
                     {
                         var snapshot = _health.Collect(throttle, uvTracker.Percent);
                         await PublishDiagAsync(snapshot);
-                        lastDiag = now;
+                        lastDiag = _time.GetTimestamp();
 
                         if (thrNow && !lastThrottled)
                         {
@@ -656,9 +688,9 @@ namespace Inferno.Mqtt.Services
                                 snapshot,
                                 cooldown: TimeSpan.FromHours(1));
                         }
-                        if (apiDownSince is { } since && now - since >= ApiDownAlertAfter)
+                        if (apiDownSince is { } since && _time.GetElapsedTime(since) >= ApiDownAlertAfter)
                         {
-                            await AlertAsync("api_down", $"Inferno API not answering since {since:T}", snapshot);
+                            await AlertAsync("api_down", $"Inferno API not answering since {apiDownSinceWall:T}", snapshot);
                         }
                     }
 
@@ -671,7 +703,7 @@ namespace Inferno.Mqtt.Services
                 }
                 catch (Exception ex)
                 {
-                    Console.WriteLine($"{DateTime.Now} Error in HealthLoop: {ex.Message}");
+                    _logger.LogError(ex, "Error in HealthLoop");
                 }
             }
         }
@@ -722,14 +754,14 @@ namespace Inferno.Mqtt.Services
         /// </summary>
         private async Task AlertAsync(string kind, string message, HealthSnapshot snapshot, TimeSpan? cooldown = null)
         {
-            var now = DateTimeOffset.Now;
-            if (_lastAlert.TryGetValue(kind, out var last) && now - last < (cooldown ?? AlertCooldown))
+            if (_lastAlert.TryGetValue(kind, out var last) && _time.GetElapsedTime(last) < (cooldown ?? AlertCooldown))
             {
                 return;
             }
-            _lastAlert[kind] = now;
+            _lastAlert[kind] = _time.GetTimestamp();
+            var now = _time.GetLocalNow();
 
-            Console.WriteLine($"{DateTime.Now} ALERT {kind}: {message}");
+            _logger.LogWarning("ALERT {Kind}: {Message}", kind, message);
             var payload = JsonSerializer.Serialize(new Dictionary<string, object>
             {
                 ["kind"] = kind,
@@ -750,7 +782,7 @@ namespace Inferno.Mqtt.Services
             await _mqttClient.EnqueueAsync(message);
         }
 
-        private async Task PublishDiagnosticsDiscoveryAsync()
+        private static void DescribeDiagnosticEntities(DiscoveryAdd add)
         {
             var device = new Dictionary<string, object>
             {
@@ -776,48 +808,48 @@ namespace Inferno.Mqtt.Services
             string Bool(string field, bool invert = false) =>
                 $"{{{{ '{(invert ? Off : On)}' if value_json.{field} else '{(invert ? On : Off)}' }}}}";
 
-            await PublishDiscoveryConfigAsync("sensor", "cpu_temp", Diag("CPU Temperature", "inferno_cpu_temp",
+            add("sensor", "cpu_temp", Diag("CPU Temperature", "inferno_cpu_temp",
                 "{{ value_json.cpu_temp_c }}",
                 new() { ["unit_of_measurement"] = "°C", ["device_class"] = "temperature", ["state_class"] = "measurement" }), needsApi: false);
 
-            await PublishDiscoveryConfigAsync("sensor", "wifi_signal", Diag("Wi-Fi Signal", "inferno_wifi_signal",
+            add("sensor", "wifi_signal", Diag("Wi-Fi Signal", "inferno_wifi_signal",
                 "{{ value_json.wifi_dbm }}",
                 new() { ["unit_of_measurement"] = "dBm", ["device_class"] = "signal_strength", ["state_class"] = "measurement" }), needsApi: false);
 
-            await PublishDiscoveryConfigAsync("sensor", "load", Diag("CPU Load (1m)", "inferno_load",
+            add("sensor", "load", Diag("CPU Load (1m)", "inferno_load",
                 "{{ value_json.load_1m }}",
                 new() { ["state_class"] = "measurement", ["icon"] = "mdi:cpu-64-bit" }), needsApi: false);
 
-            await PublishDiscoveryConfigAsync("sensor", "mem_available", Diag("Memory Available", "inferno_mem_available",
+            add("sensor", "mem_available", Diag("Memory Available", "inferno_mem_available",
                 "{{ value_json.mem_available_mb }}",
                 new() { ["unit_of_measurement"] = "MB", ["state_class"] = "measurement", ["icon"] = "mdi:memory" }), needsApi: false);
 
-            await PublishDiscoveryConfigAsync("sensor", "disk_free", Diag("Disk Free", "inferno_disk_free",
+            add("sensor", "disk_free", Diag("Disk Free", "inferno_disk_free",
                 "{{ value_json.disk_free_pct }}",
                 new() { ["unit_of_measurement"] = "%", ["state_class"] = "measurement", ["icon"] = "mdi:sd" }), needsApi: false);
 
-            await PublishDiscoveryConfigAsync("sensor", "last_boot", Diag("Last Boot", "inferno_last_boot",
+            add("sensor", "last_boot", Diag("Last Boot", "inferno_last_boot",
                 "{{ value_json.boot_time }}",
                 new() { ["device_class"] = "timestamp" }), needsApi: false);
 
-            await PublishDiscoveryConfigAsync("sensor", "throttled_raw", Diag("Throttle Flags", "inferno_throttled_raw",
+            add("sensor", "throttled_raw", Diag("Throttle Flags", "inferno_throttled_raw",
                 "{{ value_json.throttled_raw }}",
                 new() { ["icon"] = "mdi:flash-alert" }), needsApi: false);
 
-            await PublishDiscoveryConfigAsync("binary_sensor", "undervoltage", Diag("Undervoltage", "inferno_undervoltage",
+            add("binary_sensor", "undervoltage", Diag("Undervoltage", "inferno_undervoltage",
                 Bool("undervoltage_now"), new() { ["device_class"] = "problem" }), needsApi: false);
 
-            await PublishDiscoveryConfigAsync("sensor", "undervoltage_pct", Diag("Undervoltage (10 min)", "inferno_undervoltage_pct",
+            add("sensor", "undervoltage_pct", Diag("Undervoltage (10 min)", "inferno_undervoltage_pct",
                 "{{ value_json.undervoltage_pct_10m }}",
                 new() { ["unit_of_measurement"] = "%", ["state_class"] = "measurement", ["icon"] = "mdi:flash-triangle" }), needsApi: false);
 
-            await PublishDiscoveryConfigAsync("binary_sensor", "undervoltage_since_boot", Diag("Undervoltage Since Boot", "inferno_undervoltage_since_boot",
+            add("binary_sensor", "undervoltage_since_boot", Diag("Undervoltage Since Boot", "inferno_undervoltage_since_boot",
                 Bool("undervoltage_since_boot"), new() { ["device_class"] = "problem" }), needsApi: false);
 
-            await PublishDiscoveryConfigAsync("binary_sensor", "throttled", Diag("CPU Throttled", "inferno_throttled",
+            add("binary_sensor", "throttled", Diag("CPU Throttled", "inferno_throttled",
                 Bool("throttled_now"), new() { ["device_class"] = "problem" }), needsApi: false);
 
-            await PublishDiscoveryConfigAsync("binary_sensor", "self_test", Diag("Self-Test", "inferno_self_test",
+            add("binary_sensor", "self_test", Diag("Self-Test", "inferno_self_test",
                 Bool("self_test_ok", invert: true),
                 new()
                 {
@@ -826,7 +858,7 @@ namespace Inferno.Mqtt.Services
                     ["json_attributes_template"] = "{{ {'failures': value_json.self_test_failures} | tojson }}",
                 }), needsApi: false);
 
-            await PublishDiscoveryConfigAsync("binary_sensor", "api", Diag("API", "inferno_api",
+            add("binary_sensor", "api", Diag("API", "inferno_api",
                 Bool("api_ok"), new() { ["device_class"] = "connectivity" }), needsApi: false);
         }
 
@@ -844,24 +876,11 @@ namespace Inferno.Mqtt.Services
             }
         }
 
-        private void Dispose(bool disposing)
+        public override void Dispose()
         {
-            if (!disposedValue)
-            {
-                if (disposing)
-                {
-                    _stopCts.Cancel();
-                    _stopCts.Dispose();
-                    _mqttClient.Dispose();
-                }
-                disposedValue = true;
-            }
-        }
-
-        public void Dispose()
-        {
-            Dispose(true);
-            GC.SuppressFinalize(this);
+            base.Dispose();
+            _mqttClient?.Dispose();
+            _proxy.Dispose();
         }
     }
 }

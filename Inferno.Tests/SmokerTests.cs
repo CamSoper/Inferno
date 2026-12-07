@@ -233,6 +233,40 @@ public class SmokerTests
         Assert.Equal(SmokerMode.Smoke, rig.Smoker.Mode);
     }
 
+    [Theory]
+    [InlineData(179, false)]
+    [InlineData(180, true)]
+    [InlineData(400, true)]
+    [InlineData(401, false)]
+    public void SetpointController_RejectsOutOfRange(int value, bool accepted)
+    {
+        using var rig = new Rig();
+        var before = rig.Smoker.SetPoint;
+        var result = new SetpointController(rig.Smoker).Post(value);
+        if (accepted)
+        {
+            Assert.IsType<AcceptedResult>(result);
+            Assert.Equal(value, rig.Smoker.SetPoint);
+        }
+        else
+        {
+            Assert.IsType<BadRequestObjectResult>(result);
+            Assert.Equal(before, rig.Smoker.SetPoint);
+        }
+    }
+
+    [Theory]
+    [InlineData(-1, false)]
+    [InlineData(0, true)]
+    [InlineData(5, true)]
+    [InlineData(6, false)]
+    public void PValueController_RejectsOutOfRange(int value, bool accepted)
+    {
+        using var rig = new Rig();
+        var result = new PValueController(rig.Smoker).Post(value);
+        Assert.IsType(accepted ? typeof(AcceptedResult) : typeof(BadRequestObjectResult), result);
+    }
+
     [Fact]
     public async Task CancelledFeed_LeavesAugerOff()
     {
