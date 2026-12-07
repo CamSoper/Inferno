@@ -2,6 +2,7 @@
 using System.Text.Json;
 using Inferno.Common.Models;
 using Inferno.Common.Proxies;
+using Inferno.Common.Tuning;
 using MQTTnet;
 using MQTTnet.Client;
 using MQTTnet.Extensions.ManagedClient;
@@ -24,6 +25,7 @@ namespace Inferno.Mqtt.Services
         private const string TOPIC_IGNITER = "igniter";
         private const string TOPIC_FIREHEALTHY = "firehealthy";
         private const string TOPIC_PREHEATED = "preheated";
+        private const string TOPIC_FAULT = "fault";
 
         // Telemetry. The bridge's MQTT last will flips AVAILABILITY to "offline" if the
         // Pi dies or drops off the network; API_AVAILABILITY tracks whether the API
@@ -120,6 +122,7 @@ namespace Inferno.Mqtt.Services
             {
                 Console.WriteLine($"{DateTime.Now} MQTT connected; publishing availability");
                 await PublishAsync(TOPIC_AVAILABILITY, ONLINE, retain: true);
+                await ClearRetainedCommandsAsync();
             };
 
             await _mqttClient.StartAsync(managedMqttClientOptions);
@@ -216,6 +219,17 @@ namespace Inferno.Mqtt.Services
                 ["unique_id"] = "inferno_mode_sensor",
             });
 
+            // Why the smoker is in Error ("None" otherwise). Error is sticky until
+            // someone selects Ready on a cool grill, so this says what to look at.
+            await PublishDiscoveryConfigAsync("sensor", "fault", new Dictionary<string, object>
+            {
+                ["name"] = "Fault",
+                ["state_topic"] = GetStateTopic(TOPIC_FAULT),
+                ["icon"] = "mdi:alert-octagon",
+                ["device"] = device,
+                ["unique_id"] = "inferno_fault",
+            });
+
             // Binary sensor entities
             await PublishDiscoveryConfigAsync("binary_sensor", "auger", new Dictionary<string, object>
             {
@@ -290,8 +304,8 @@ namespace Inferno.Mqtt.Services
                 ["name"] = "Set Point",
                 ["state_topic"] = GetStateTopic(TOPIC_SETPOINT),
                 ["command_topic"] = GetCommandTopic(TOPIC_SETPOINT),
-                ["min"] = 180,
-                ["max"] = 400,
+                ["min"] = SmokerTuning.MinSetPoint,
+                ["max"] = SmokerTuning.MaxSetPoint,
                 ["step"] = 5,
                 ["unit_of_measurement"] = "°F",
                 ["icon"] = "mdi:thermometer-check",
@@ -304,8 +318,8 @@ namespace Inferno.Mqtt.Services
                 ["name"] = "P-Value",
                 ["state_topic"] = GetStateTopic(TOPIC_PVALUE),
                 ["command_topic"] = GetCommandTopic(TOPIC_PVALUE),
-                ["min"] = 0,
-                ["max"] = 5,
+                ["min"] = SmokerTuning.MinPValue,
+                ["max"] = SmokerTuning.MaxPValue,
                 ["step"] = 1,
                 ["icon"] = "mdi:fire",
                 ["device"] = device,
@@ -373,29 +387,77 @@ namespace Inferno.Mqtt.Services
         private async Task ProcessCommand(MqttApplicationMessageReceivedEventArgs args)
         {
             var topic = args.ApplicationMessage.Topic;
-            var payload = Encoding.UTF8.GetString(args.ApplicationMessage.Payload);
+            var payload = Encoding.UTF8.GetString(args.ApplicationMessage.Payload ?? Array.Empty<byte>());
+
+            if (!IsLiveCommand(args.ApplicationMessage))
+            {
+                if (payload.Length > 0)
+                {
+                    Console.WriteLine($"{DateTime.Now} Ignored retained command on {topic}: {payload}");
+                }
+                return;
+            }
+
             Console.WriteLine($"{DateTime.Now} Received on {topic}: {payload}");
 
-            if (topic == SmokerBridge.GetCommandTopic(TOPIC_MODE))
+            try
             {
-                if (Enum.TryParse(payload, true, out SmokerMode mode))
-                {
-                    await _proxy.SetModeAsync(mode);
-                }
+                await DispatchCommandAsync(topic, payload);
             }
-            else if (topic == SmokerBridge.GetCommandTopic(TOPIC_SETPOINT))
+            catch (Exception ex)
+            {
+                // The API refuses some commands on purpose (403: Ready on a hot grill,
+                // cooking from Error). Log and carry on; an exception escaping here
+                // went unobserved.
+                Console.WriteLine($"{DateTime.Now} Command on {topic} ({payload}) failed: {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// A retained command is a command from the past: the broker replays it on
+        /// every reconnect, so a "Smoke" someone once published with retain would
+        /// relight the smoker after every Wi-Fi blip or reboot (INF-9). Commands only
+        /// count when they're sent live. Empty payloads are our own retained-clears.
+        /// </summary>
+        internal static bool IsLiveCommand(MqttApplicationMessage message) =>
+            !message.Retain && message.Payload is { Length: > 0 };
+
+        private Task DispatchCommandAsync(string topic, string payload)
+        {
+            if (topic == GetCommandTopic(TOPIC_MODE))
+            {
+                if (SmokerModeParser.TryParse(payload, out SmokerMode mode))
+                {
+                    return _proxy.SetModeAsync(mode);
+                }
+                Console.WriteLine($"{DateTime.Now} Ignored unknown mode '{payload}'.");
+            }
+            else if (topic == GetCommandTopic(TOPIC_SETPOINT))
             {
                 if (int.TryParse(payload, out var setPoint))
                 {
-                    await _proxy.SetSetPointAsync(setPoint);
+                    return _proxy.SetSetPointAsync(setPoint);
                 }
             }
-            else if (topic == SmokerBridge.GetCommandTopic(TOPIC_PVALUE))
+            else if (topic == GetCommandTopic(TOPIC_PVALUE))
             {
                 if (int.TryParse(payload, out var pValue))
                 {
-                    await _proxy.SetPValueAsync(pValue);
+                    return _proxy.SetPValueAsync(pValue);
                 }
+            }
+            return Task.CompletedTask;
+        }
+
+        /// <summary>
+        /// Deletes any retained message on the command topics (an empty retained
+        /// publish does that), so nothing old is left to replay.
+        /// </summary>
+        private async Task ClearRetainedCommandsAsync()
+        {
+            foreach (var t in new[] { TOPIC_MODE, TOPIC_SETPOINT, TOPIC_PVALUE })
+            {
+                await PublishAsync(GetCommandTopic(t), "", retain: true);
             }
         }
 
@@ -463,6 +525,11 @@ namespace Inferno.Mqtt.Services
                     await SendUpdateMessage(status.Mode,
                                             _lastStatus.Mode,
                                             TOPIC_MODE,
+                                            forceUpdate);
+
+                    await SendUpdateMessage(status.Fault,
+                                            _lastStatus.Fault,
+                                            TOPIC_FAULT,
                                             forceUpdate);
 
                     await SendUpdateMessage(status.SetPoint.ToString(),

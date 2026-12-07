@@ -2,6 +2,7 @@ using Inferno.Api.Interfaces;
 using Inferno.Api.Services;
 using Inferno.Common.Interfaces;
 using Inferno.Common.Models;
+using Inferno.Common.Tuning;
 using Microsoft.Extensions.Time.Testing;
 
 namespace Inferno.Tests;
@@ -28,9 +29,18 @@ public class FireMinderTests
             Temps = Temps
         };
 
+        public FaultReason LastFault { get; private set; }
+
         public bool SetMode(SmokerMode mode)
         {
             Mode = mode;
+            return true;
+        }
+
+        public bool SetError(FaultReason reason)
+        {
+            LastFault = reason;
+            Mode = SmokerMode.Error;
             return true;
         }
     }
@@ -80,11 +90,12 @@ public class FireMinderTests
         fm.Tick();
         Assert.True(igniter.IsOn);   // igniter lit for the cold start
 
-        // Climb +6F every 3.5 min from 75 toward 150. Total elapsed (~16 min) exceeds
-        // the 10 min igniter timeout, but steady progress keeps it alive.
+        // Climb +6F every 90 s from 75 toward 150. Total elapsed (18 min) exceeds
+        // the 10 min no-progress timeout, but steady progress keeps it alive (the
+        // hard 20 min cap on one attempt is tested separately).
         foreach (var temp in new double[] { 81, 87, 93, 99, 105, 111, 117, 123, 129, 135, 141, 147 })
         {
-            clock.Advance(TimeSpan.FromSeconds(210));
+            clock.Advance(TimeSpan.FromSeconds(90));
             SetGrill(smoker, temp);
             fm.Tick();
 
@@ -467,6 +478,248 @@ public class FireMinderTests
 
         Assert.NotEqual(SmokerMode.Error, smoker.Mode);
         Assert.True(fm.IsFireHealthy);
+        Assert.False(igniter.IsOn);
+    }
+
+    // ---- INF-10: bounded igniter time and relights ----
+
+    [Fact]
+    public void SlowCreep_PastTheIgniterCap_Errors()
+    {
+        // A creep that keeps "making progress" used to hold the igniter on for hours.
+        var smoker = new FakeSmoker { Mode = SmokerMode.Hold, SetPoint = 250 };
+        var igniter = new FakeRelay();
+        var clock = new FakeTimeProvider();
+        var fm = new FireMinder(smoker, igniter, clock, autoStart: false);
+        fm.ResetFireStatus();
+        SetGrill(smoker, 60);
+        fm.Tick();
+        Assert.True(igniter.IsOn);
+
+        double temp = 60;
+        for (int i = 0; i < 14; i++) // +6F every 90 s: progress every time, 21 minutes
+        {
+            clock.Advance(TimeSpan.FromSeconds(90));
+            temp += 6;
+            SetGrill(smoker, temp);
+            fm.Tick();
+        }
+
+        Assert.Equal(SmokerMode.Error, smoker.Mode);
+        Assert.Equal(FaultReason.IgniterTimeout, smoker.LastFault);
+        Assert.False(igniter.IsOn);
+    }
+
+    private static void TripRecovery(FireMinder fm, FakeSmoker smoker, FakeTimeProvider clock)
+    {
+        // A slow decline (2F a tick), so the lid detector doesn't read it as a lid.
+        for (double t = smoker.Temps.GrillTemp; t > 160; t -= 2)
+        {
+            SetGrill(smoker, t);
+            fm.Tick();
+        }
+        SetGrill(smoker, 160);
+        fm.Tick();
+        clock.Advance(TimeSpan.FromSeconds(46));
+        fm.Tick();
+        Assert.True(fm.IsReigniting);
+    }
+
+    private static void Recover(FireMinder fm, FakeSmoker smoker)
+    {
+        SetGrill(smoker, 200);
+        fm.Tick();
+        Assert.True(fm.IsFireHealthy);
+    }
+
+    [Fact]
+    public void FourthRelight_InOneCook_Errors()
+    {
+        var (fm, smoker, igniter, clock) = EstablishedFire();
+        for (int i = 1; i <= SmokerTuning.MaxReignitionsPerCook; i++)
+        {
+            TripRecovery(fm, smoker, clock);
+            Assert.Equal(i, fm.Reignitions);
+            Recover(fm, smoker);
+        }
+
+        for (double t = 200; t > 160; t -= 2)
+        {
+            SetGrill(smoker, t);
+            fm.Tick();
+        }
+        SetGrill(smoker, 160);
+        fm.Tick();
+        clock.Advance(TimeSpan.FromSeconds(46));
+        fm.Tick();
+
+        Assert.Equal(SmokerMode.Error, smoker.Mode);
+        Assert.Equal(FaultReason.ReignitionLimit, smoker.LastFault);
+        Assert.False(igniter.IsOn);
+    }
+
+    [Fact]
+    public void Recovery_ClimbingTooSlowly_Errors()
+    {
+        var (fm, smoker, igniter, clock) = EstablishedFire();
+        TripRecovery(fm, smoker, clock); // at 160
+
+        // +6F every 4 minutes: "progress" by the old rule, but 1.5F/min overall
+        // would pass; 0.75F/min doesn't.
+        double temp = 160;
+        for (int i = 0; i < 2; i++)
+        {
+            clock.Advance(TimeSpan.FromMinutes(4));
+            temp += 3;
+            SetGrill(smoker, temp);
+            fm.Tick();
+        }
+
+        Assert.Equal(SmokerMode.Error, smoker.Mode);
+        Assert.Equal(FaultReason.FireOut, smoker.LastFault);
+    }
+
+    [Fact]
+    public void ResetFireStatus_ClearsTheRelightCount()
+    {
+        var (fm, smoker, igniter, clock) = EstablishedFire();
+        TripRecovery(fm, smoker, clock);
+        Assert.Equal(1, fm.Reignitions);
+        fm.ResetFireStatus();
+        Assert.Equal(0, fm.Reignitions);
+    }
+
+    // ---- INF-2: over-temperature and plausibility ----
+
+    [Fact]
+    public void AbsoluteOverTemp_ErrorsAfterAFewTicks_NotOnOneGlitch()
+    {
+        var (fm, smoker, igniter, clock) = EstablishedFire();
+        SetGrill(smoker, 600);
+        fm.Tick();
+        SetGrill(smoker, 230);
+        fm.Tick();
+        Assert.NotEqual(SmokerMode.Error, smoker.Mode);
+
+        SetGrill(smoker, 600);
+        for (int i = 0; i < SmokerTuning.AbsoluteOverTempTicks; i++) fm.Tick();
+        Assert.Equal(SmokerMode.Error, smoker.Mode);
+        Assert.Equal(FaultReason.OverTemperature, smoker.LastFault);
+    }
+
+    [Theory]
+    [InlineData(SmokerMode.Hold, 225, 330, true)]   // limit 325
+    [InlineData(SmokerMode.Hold, 225, 320, false)]
+    [InlineData(SmokerMode.Hold, 300, 405, true)]   // limit 400
+    [InlineData(SmokerMode.Sear, 400, 480, false)]  // limit 500
+    [InlineData(SmokerMode.Sear, 400, 510, true)]
+    [InlineData(SmokerMode.Smoke, 180, 300, false)] // limit 325 (floor)
+    public void SustainedOverSetPoint_ErrorsAfterFiveMinutes(SmokerMode mode, int setPoint, double grill, bool trips)
+    {
+        var (fm, smoker, igniter, clock) = EstablishedFire();
+        smoker.Mode = mode;
+        smoker.SetPoint = setPoint;
+        SetGrill(smoker, grill);
+        fm.Tick();
+        clock.Advance(SmokerTuning.OverSetPointDuration - TimeSpan.FromSeconds(1));
+        fm.Tick();
+        Assert.NotEqual(SmokerMode.Error, smoker.Mode);
+
+        clock.Advance(TimeSpan.FromSeconds(2));
+        fm.Tick();
+        Assert.Equal(trips, smoker.Mode == SmokerMode.Error);
+    }
+
+    private static (FireMinder fm, FakeSmoker smoker, FakeRelay auger, FakeTimeProvider clock) EstablishedHoldWithAuger(int setPoint = 225)
+    {
+        var smoker = new FakeSmoker { Mode = SmokerMode.Hold, SetPoint = setPoint };
+        var igniter = new FakeRelay();
+        var auger = new FakeRelay();
+        var clock = new FakeTimeProvider();
+        var fm = new FireMinder(smoker, igniter, clock, autoStart: false, auger: auger);
+        fm.ResetFireStatus();
+        SetGrill(smoker, setPoint - 10);
+        fm.Tick();
+        fm.Tick();
+        Assert.True(fm.IsFireStarted);
+        return (fm, smoker, auger, clock);
+    }
+
+    [Fact]
+    public void Runaway_FullFeedWithNoRise_Errors()
+    {
+        // The grease-on-the-probe case: it reads a steady 200F while the fire is far
+        // hotter, so the PID asks for 100% duty forever.
+        var (fm, smoker, auger, clock) = EstablishedHoldWithAuger();
+        auger.On();
+        SetGrill(smoker, 215);
+        for (int i = 0; i < 16 * 60; i++)
+        {
+            clock.Advance(TimeSpan.FromSeconds(1));
+            fm.Tick();
+            if (smoker.Mode == SmokerMode.Error) break;
+        }
+
+        Assert.Equal(SmokerMode.Error, smoker.Mode);
+        Assert.Equal(FaultReason.Runaway, smoker.LastFault);
+    }
+
+    [Fact]
+    public void Runaway_FullFeedAndClimbing_IsFine()
+    {
+        var (fm, smoker, auger, clock) = EstablishedHoldWithAuger(300);
+        auger.On();
+        double temp = 290;
+        for (int i = 0; i < 16 * 60; i++)
+        {
+            clock.Advance(TimeSpan.FromSeconds(1));
+            temp += 0.02; // ~19F over 16 minutes
+            SetGrill(smoker, temp);
+            fm.Tick();
+        }
+        Assert.NotEqual(SmokerMode.Error, smoker.Mode);
+    }
+
+    [Fact]
+    public void Runaway_ModestDuty_IsFine()
+    {
+        var (fm, smoker, auger, clock) = EstablishedHoldWithAuger();
+        SetGrill(smoker, 215);
+        for (int i = 0; i < 16 * 60; i++)
+        {
+            clock.Advance(TimeSpan.FromSeconds(1));
+            if (i % 2 == 0) auger.On(); else auger.Off(); // 50%
+            fm.Tick();
+        }
+        Assert.NotEqual(SmokerMode.Error, smoker.Mode);
+    }
+
+    [Fact]
+    public void Runaway_MaxSetPointIsExempt()
+    {
+        // Hold at the max setting feeds continuously by design and may plateau
+        // below 400F on a cold day.
+        var (fm, smoker, auger, clock) = EstablishedHoldWithAuger(SmokerTuning.MaxSetPoint);
+        auger.On();
+        SetGrill(smoker, 370);
+        for (int i = 0; i < 16 * 60; i++)
+        {
+            clock.Advance(TimeSpan.FromSeconds(1));
+            fm.Tick();
+        }
+        Assert.NotEqual(SmokerMode.Error, smoker.Mode);
+    }
+
+    [Fact]
+    public void NotCooking_DoesNothing()
+    {
+        var smoker = new FakeSmoker { Mode = SmokerMode.Shutdown };
+        var igniter = new FakeRelay();
+        var clock = new FakeTimeProvider();
+        var fm = new FireMinder(smoker, igniter, clock, autoStart: false);
+        SetGrill(smoker, 900);
+        for (int i = 0; i < 30; i++) fm.Tick();
+        Assert.Equal(SmokerMode.Shutdown, smoker.Mode);
         Assert.False(igniter.IsOn);
     }
 }

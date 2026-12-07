@@ -1,15 +1,31 @@
 ﻿using Inferno.Api.Interfaces;
 using Inferno.Common.Interfaces;
 using Inferno.Common.Models;
+using Inferno.Common.Tuning;
 using Inferno.Api.Pid;
 using Inferno.Common.Extensions;
 using Microsoft.Extensions.Logging;
 
 namespace Inferno.Api.Services
 {
+    /// <summary>
+    /// The smoker's state machine. <see cref="ModeLoop"/> runs the current mode one
+    /// step at a time (one auger cycle, or a one-second idle tick); <see cref="SetMode"/>
+    /// changes the mode and interrupts the running step.
+    ///
+    /// Safety rules this class owns (see the Dec 2026 review, INF-1..29):
+    /// - Only defined modes are accepted, and every step ends with the auger off
+    ///   unless it's deliberately feeding.
+    /// - Error is sticky: it clears only to Ready, and only once the grill is cool.
+    /// - A hot grill keeps its blower: Shutdown runs until the grill cools, Ready is
+    ///   refused while hot, and a restart on a hot grill starts in Shutdown.
+    /// - Every cooking mode runs the same safety diversions first (lid open,
+    ///   relighting, fire not started yet).
+    /// </summary>
     public class Smoker : ISmoker, IDisposable
     {
-        SmokerMode _mode;
+        volatile SmokerMode _mode;
+        volatile FaultReason _fault = FaultReason.None;
         IRelayDevice _auger;
         IRelayDevice _blower;
         IRelayDevice _igniter;
@@ -22,38 +38,16 @@ namespace Inferno.Api.Services
         // measurements and so tests can drive time deterministically.
         readonly TimeProvider _timeProvider;
 
+        // One lock for every mode change and every FireMinder decision, so a mode
+        // set from the API can't overwrite a fault FireMinder is raising (INF-19).
+        readonly object _stateLock = new();
+
         int _setPoint;
         /// <summary>
         /// Arbitrary factor to determine how much to run the auger each cycle in Smoke mode.
-        /// Borrowed from Traeger's "P" setting. 1 is the lowest, 5 is the highest.
+        /// Borrowed from Traeger's "P" setting. 0 is the most fuel, 5 the least.
         /// </summary>
         int _pValue;
-        int _maxSetPoint = 400;
-        int _minSetPoint = 180;
-
-        int _maxGrillTemp = 425;
-
-        /// <summary>
-        /// In Sear, how far above the ignition temperature the grill must climb before
-        /// the auger switches from the gentle establishing feed to a continuous full
-        /// feed. A margin relative to where the fire actually caught — not a fixed
-        /// absolute temp — so a cold or windy start (where the firepot settles lower)
-        /// still reaches full feed instead of stalling under the old absolute 180F gate.
-        /// Lower this if the worst windy days still stall before full feed.
-        /// </summary>
-        int _searEstablishMargin = 25;
-
-        /// <summary>
-        /// Timeout for the blower to run after shutdown.
-        /// </summary>
-        TimeSpan _shutdownBlowerTimeout = TimeSpan.FromMinutes(10);
-        
-        /// <summary>
-        /// Hold cycle time. This is the amount of time a Hold iteration takes in total.
-        /// The PID determines a period of time to run the auger as a percentage of this time.
-        /// Also used in Sear mode to determine how long to run the auger when the grill is too hot.
-        /// </summary>
-        TimeSpan _holdCycle = TimeSpan.FromSeconds(20);
 
         // Per-mode token: cancelled by SetMode to interrupt the running mode's delay.
         // Guarded by _ctsLock so SetMode's Cancel() can never race ModeLoop's Dispose().
@@ -67,35 +61,11 @@ namespace Inferno.Api.Services
         // duration so a wall-clock step can't cut the cooldown short or hang it.
         long _lastModeChangeTimestamp;
 
-        /// <summary>
-        /// Maximum value for the PID output. This is the maximum amount of the "hold" cycle time that the auger will run.
-        /// </summary>
-        double _uMax = 1.0;
-        /// <summary>
-        /// Minimum value for the PID output. This is the minimum amount of the "hold" cycle time that the auger will run.
-        /// Too low of a value can cause the fire to go out. Too high of a value can result in the fire being too hot.
-        /// </summary>
-        double _uMin = 0.175;
-
-        /// <summary>
-        /// Fire-sustaining floor feed, used to ride out a lid-open temperature drop.
-        /// Keeps fuel on the fire without over-feeding an open, oxygen-rich firepot
-        /// (which would flare and overshoot when the lid closes). Never zero — that
-        /// would starve the fire. ~17% duty, in line with the PID floor (_uMin).
-        /// No recovery path may ever feed below this; the original starvation bug fed
-        /// ~5%, well under it.
-        /// </summary>
-        TimeSpan _maintenanceFeedRunTime = TimeSpan.FromSeconds(5);
-        TimeSpan _maintenanceFeedWaitTime = TimeSpan.FromSeconds(25);
-
-        /// <summary>
-        /// Aggressive feed to recover a genuinely struggling fire. FireMinder has the
-        /// igniter lit during recovery, so pellets light as they land. High duty with
-        /// a short off-gap (~75%): rebuilds the coal bed fast, but the gap lets each
-        /// charge catch before the next so fuel doesn't pile up and smother the embers.
-        /// </summary>
-        TimeSpan _recoveryFeedRunTime = TimeSpan.FromSeconds(15);
-        TimeSpan _recoveryFeedWaitTime = TimeSpan.FromSeconds(5);
+        // Until the first valid grill reading after start-up, we don't know whether
+        // we came back from a crash or deploy on a lit firepot (INF-5).
+        bool _startupCheckPending = true;
+        readonly long _startedTimestamp;
+        static readonly TimeSpan StartupCheckTimeout = TimeSpan.FromSeconds(10);
 
         Task _modeLoopTask;
         Task _preheatLoopTask;
@@ -103,13 +73,18 @@ namespace Inferno.Api.Services
         FireMinder _fireMinder;
         PreheatMonitor _preheatMonitor;
 
+        /// <param name="autoStart">
+        /// False for tests: nothing runs in the background, and the test drives the
+        /// state machine with <see cref="StepAsync"/> and <see cref="FireMinder"/>.Tick().
+        /// </param>
         public Smoker(IRelayDevice auger,
                         IRelayDevice blower,
                         IRelayDevice igniter,
                         IRtdArray rtdArray,
                         IDisplay display,
                         ILoggerFactory loggerFactory,
-                        TimeProvider? timeProvider = null)
+                        TimeProvider? timeProvider = null,
+                        bool autoStart = true)
         {
             _auger = auger;
             _blower = blower;
@@ -120,21 +95,45 @@ namespace Inferno.Api.Services
             _timeProvider = timeProvider ?? TimeProvider.System;
 
             _mode = SmokerMode.Ready;
-            _setPoint = _minSetPoint;
+            _setPoint = SmokerTuning.MinSetPoint;
             _lastModeChange = _timeProvider.GetLocalNow().DateTime;
             _lastModeChangeTimestamp = _timeProvider.GetTimestamp();
-            PValue = 2;
+            _startedTimestamp = _lastModeChangeTimestamp;
+            PValue = SmokerTuning.DefaultPValue;
 
-            _pid = new SmokerPid(60.0, 180.0, 45.0, _timeProvider, loggerFactory.CreateLogger<SmokerPid>());
+            _pid = new SmokerPid(SmokerTuning.PidProportionalBand, SmokerTuning.PidIntegralTime, SmokerTuning.PidDerivativeTime,
+                _timeProvider, loggerFactory.CreateLogger<SmokerPid>());
 
-            _displayUpdater = new DisplayUpdater(this, _display, loggerFactory.CreateLogger<DisplayUpdater>());
-            _fireMinder = new FireMinder(this, _igniter, _timeProvider, logger: loggerFactory.CreateLogger<FireMinder>());
+            _fireMinder = new FireMinder(this, _igniter, _timeProvider,
+                autoStart: autoStart,
+                logger: loggerFactory.CreateLogger<FireMinder>(),
+                auger: _auger,
+                readGrill: () => _rtdArray.GrillTemp,
+                grillUnchangedFor: () => _rtdArray.GrillUnchangedFor,
+                syncRoot: _stateLock);
             _preheatMonitor = new PreheatMonitor();
-            _modeLoopTask = ModeLoop();
-            _preheatLoopTask = PreheatLoop();
+            _displayUpdater = new DisplayUpdater(this, _display, loggerFactory.CreateLogger<DisplayUpdater>(),
+                _timeProvider, autoStart);
+
+            lock (_ctsLock)
+            {
+                _cts = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCts.Token);
+            }
+
+            // Task.Run so a constructor never runs loop code synchronously: the first
+            // pass of a loop could otherwise block DI from ever finishing (INF-8).
+            _modeLoopTask = autoStart ? Task.Run(ModeLoop) : Task.CompletedTask;
+            _preheatLoopTask = autoStart ? Task.Run(PreheatLoop) : Task.CompletedTask;
         }
 
+        internal FireMinder FireMinder => _fireMinder;
+
+        /// <summary>True after Dispose if the blower was left running on a hot grill.</summary>
+        public bool LeftBlowerRunning { get; private set; }
+
         public SmokerMode Mode => _mode;
+
+        public FaultReason Fault => _fault;
 
         public int SetPoint
         {
@@ -144,15 +143,15 @@ namespace Inferno.Api.Services
             }
             set
             {
-                _setPoint = value.Clamp(_minSetPoint, _maxSetPoint);
+                _setPoint = value.Clamp(SmokerTuning.MinSetPoint, SmokerTuning.MaxSetPoint);
             }
         }
         public int PValue
         {
-            get => _pValue;            
+            get => _pValue;
             set
             {
-                _pValue = value.Clamp(0, 5);
+                _pValue = value.Clamp(SmokerTuning.MinPValue, SmokerTuning.MaxPValue);
             }
         }
         public Temps Temps => new Temps()
@@ -182,76 +181,165 @@ namespace Inferno.Api.Services
                     ModeTime = _lastModeChange,
                     CurrentTime = _timeProvider.GetLocalNow().DateTime,
                     Pid = _mode == SmokerMode.Hold ? _lastPid : null,
+                    Fault = _fault.ToString(),
                 };
             }
         }
-        
-        public bool SetMode(SmokerMode newMode)
-        {
-            _logger.LogInformation("Setting mode {NewMode}.", newMode);
 
+        /// <summary>Selecting Error directly is an emergency stop, recorded as <see cref="FaultReason.Manual"/>.</summary>
+        public bool SetMode(SmokerMode newMode) =>
+            ChangeMode(newMode, newMode == SmokerMode.Error ? FaultReason.Manual : FaultReason.None);
+
+        public bool SetError(FaultReason reason) =>
+            ChangeMode(SmokerMode.Error, reason == FaultReason.None ? FaultReason.Manual : reason);
+
+        bool ChangeMode(SmokerMode newMode, FaultReason reason)
+        {
+            bool changed;
+            lock (_stateLock)
+            {
+                if (!TryChangeModeLocked(newMode, reason, out changed))
+                {
+                    return false;
+                }
+            }
+
+            if (changed)
+            {
+                // Interrupt the running mode's in-flight delay, outside the state lock:
+                // Cancel() can run the mode loop's continuation inline on this thread.
+                // ModeLoop owns disposal of the token (under _ctsLock), so this is safe.
+                lock (_ctsLock)
+                {
+                    if (_cts != null && !_cts.IsCancellationRequested)
+                    {
+                        _cts.Cancel();
+                    }
+                }
+            }
+            return true;
+        }
+
+        bool TryChangeModeLocked(SmokerMode newMode, FaultReason reason, out bool changed)
+        {
+            changed = false;
             SmokerMode currentMode = _mode;
+
+            // Enum.Parse happily produces modes like (SmokerMode)99. No step handles
+            // those, so they must never get in (INF-1).
+            if (!Enum.IsDefined(newMode))
+            {
+                _logger.LogWarning("Rejected undefined mode {NewMode}.", (int)newMode);
+                return false;
+            }
 
             if (newMode == currentMode)
             {
                 return true;
             }
 
-            // A new mode starts a fresh PID record; don't report the last hold's terms.
-            _lastPid = null;
+            _logger.LogInformation("Mode change {CurrentMode} -> {NewMode}{Reason}.", currentMode, newMode,
+                newMode == SmokerMode.Error ? $" ({reason})" : "");
 
-            if (newMode == SmokerMode.Ready &&
-                currentMode.IsCookingMode())
+            if (newMode == SmokerMode.Ready && currentMode.IsCookingMode())
             {
-                return false;
-            }
-
-            if (newMode.IsCookingMode() && 
-                currentMode == SmokerMode.Shutdown)
-            {
+                _logger.LogWarning("Rejected {NewMode}: shut down first.", newMode);
                 return false;
             }
 
             if (newMode.IsCookingMode() &&
-                currentMode == SmokerMode.Ready)
+                (currentMode == SmokerMode.Shutdown || currentMode == SmokerMode.Error))
+            {
+                // Relighting from Error would ignite onto whatever unburnt pellets the
+                // failed attempt left in the pot (INF-7).
+                _logger.LogWarning("Rejected {NewMode} from {CurrentMode}.", newMode, currentMode);
+                return false;
+            }
+
+            if (newMode == SmokerMode.Shutdown && currentMode == SmokerMode.Error)
+            {
+                // Error is already running the blower; Shutdown would auto-clear it to
+                // Ready after the cool-down without anyone seeing the fault.
+                _logger.LogWarning("Rejected Shutdown from Error: acknowledge with Ready once cool.");
+                return false;
+            }
+
+            if (newMode == SmokerMode.Ready &&
+                (currentMode == SmokerMode.Shutdown || currentMode == SmokerMode.Error) &&
+                !IsCoolEnoughForReady())
+            {
+                // Ready turns the blower off; on a hot firepot that invites burn-back
+                // and smoke in the hopper (INF-6).
+                _logger.LogWarning("Rejected Ready: grill is still hot ({Grill}F).", _rtdArray.GrillTemp);
+                return false;
+            }
+
+            if (newMode.IsCookingMode() && currentMode == SmokerMode.Ready)
             {
                 _fireMinder.ResetFireStatus();
             }
 
+            // A new mode starts a fresh PID record; don't report the last hold's terms.
+            _lastPid = null;
+
             if (newMode == SmokerMode.Smoke)
             {
-                _setPoint = _minSetPoint;
+                _setPoint = SmokerTuning.MinSetPoint;
             }
 
             if (newMode == SmokerMode.Sear)
             {
-                _setPoint = _maxSetPoint;
+                _setPoint = SmokerTuning.MaxSetPoint;
             }
 
             if (!newMode.IsCookingMode())
             {
-                SetPoint = _minSetPoint;
+                SetPoint = SmokerTuning.MinSetPoint;
             }
 
-            if (newMode == SmokerMode.Ready || newMode == SmokerMode.Shutdown)
+            if (newMode == SmokerMode.Ready || newMode == SmokerMode.Shutdown || newMode == SmokerMode.Error)
             {
                 _preheatMonitor.Reset();
             }
 
+            if (newMode == SmokerMode.Error)
+            {
+                _fault = reason;
+                // Cut fuel and spark now rather than at the next mode step.
+                _auger.Off();
+                _igniter.Off();
+                _blower.On();
+            }
+            else
+            {
+                _fault = FaultReason.None;
+            }
+
             _mode = newMode;
+            _startupCheckPending = false;
             _lastModeChange = _timeProvider.GetLocalNow().DateTime;
             _lastModeChangeTimestamp = _timeProvider.GetTimestamp();
-            // Interrupt the running mode's in-flight delay. ModeLoop owns disposal of
-            // the token (under the same lock), so cancelling here is always safe.
-            lock (_ctsLock)
-            {
-                if (_cts != null && !_cts.IsCancellationRequested)
-                {
-                    _cts.Cancel();
-                }
-            }
+            changed = true;
             return true;
         }
+
+        TimeSpan TimeInMode => _timeProvider.GetElapsedTime(_lastModeChangeTimestamp);
+
+        /// <summary>
+        /// Cool enough to turn the blower off. With no valid reading there's no way
+        /// to know, so allow it only after a long blind cool-down.
+        /// </summary>
+        bool IsCoolEnoughForReady()
+        {
+            double grill = _rtdArray.GrillTemp;
+            if (double.IsNaN(grill))
+            {
+                return TimeInMode >= SmokerTuning.BlindCooldown;
+            }
+            return grill < SmokerTuning.HotGrillTemp;
+        }
+
+        Task Delay(TimeSpan delay, CancellationToken token) => Task.Delay(delay, _timeProvider, token);
 
         ///<summary>
         /// Main control loop.
@@ -261,57 +349,128 @@ namespace Inferno.Api.Services
             _logger.LogDebug("Starting mode loop.");
             while (!_lifetimeCts.IsCancellationRequested)
             {
-                // Fresh per-mode token, linked to the lifetime token so Dispose() also
-                // unblocks the running mode. The previous iteration's token is disposed
-                // here (its awaits have all completed) under the lock SetMode uses to
-                // cancel, so Cancel() and Dispose() can never race.
-                lock (_ctsLock)
-                {
-                    _cts?.Dispose();
-                    _cts = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCts.Token);
-                }
-
-                // The PID only runs in Hold. Any other mode is a gap in its updates,
-                // so make the next Hold pass re-seed rather than integrate across it.
-                if (_mode != SmokerMode.Hold)
-                    _pid.Pause();
-
                 try
                 {
-                    switch (_mode)
-                    {
-                        case SmokerMode.Error:
-                        case SmokerMode.Shutdown:
-                            await Shutdown();
-                            break;
-
-                        case SmokerMode.Hold:
-                            await Hold();
-                            break;
-
-                        case SmokerMode.Sear:
-                            await Sear();
-                            break;
-
-                        case SmokerMode.Smoke:
-                            await Smoke();
-                            break;
-
-                        case SmokerMode.Ready:
-                            await Ready();
-                            break;
-                    }
+                    await StepAsync();
                 }
                 catch (Exception ex)
                 {
                     _logger.LogError(ex, "Mode loop exception in {Mode} mode.", _mode);
                     // Back off briefly so a persistently-throwing mode method can't
                     // spin the loop at 100% CPU.
-                    try { await Task.Delay(TimeSpan.FromSeconds(1), _lifetimeCts.Token); }
+                    try { await Delay(TimeSpan.FromSeconds(1), _lifetimeCts.Token); }
                     catch (OperationCanceledException) { break; }
                 }
-
             }
+        }
+
+        /// <summary>
+        /// Runs one step of the current mode: one auger cycle, or a one-second tick.
+        /// The loop calls it forever; tests call it directly.
+        /// </summary>
+        internal async Task StepAsync()
+        {
+            // Fresh per-mode token, linked to the lifetime token so Dispose() also
+            // unblocks the running mode. The previous step's token is disposed
+            // here (its awaits have all completed) under the lock SetMode uses to
+            // cancel, so Cancel() and Dispose() can never race.
+            lock (_ctsLock)
+            {
+                _cts?.Dispose();
+                _cts = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCts.Token);
+            }
+
+            SmokerMode mode = _mode;
+
+            // The PID only runs in Hold. Any other mode is a gap in its updates,
+            // so make the next Hold pass re-seed rather than integrate across it.
+            if (mode != SmokerMode.Hold)
+                _pid.Pause();
+
+            if (mode.IsCookingMode() && await TryRunSafetyFeed())
+            {
+                return;
+            }
+
+            switch (mode)
+            {
+                case SmokerMode.Error:
+                    await ErrorStep();
+                    break;
+
+                case SmokerMode.Shutdown:
+                    await Shutdown();
+                    break;
+
+                case SmokerMode.Hold:
+                    await Hold();
+                    break;
+
+                case SmokerMode.Sear:
+                    await Sear();
+                    break;
+
+                case SmokerMode.Smoke:
+                    await Smoke();
+                    break;
+
+                case SmokerMode.Ready:
+                    await Ready();
+                    break;
+
+                default:
+                    // Unreachable while SetMode validates, but if a mode ever slips
+                    // through, cut fuel instead of spinning (INF-1).
+                    _logger.LogError("No step for mode {Mode}; forcing Error.", (int)mode);
+                    _auger.Off();
+                    _igniter.Off();
+                    lock (_stateLock)
+                    {
+                        _mode = SmokerMode.Error;
+                        _fault = FaultReason.InvalidMode;
+                        _lastModeChangeTimestamp = _timeProvider.GetTimestamp();
+                    }
+                    break;
+            }
+        }
+
+        /// <summary>
+        /// The diversions every cooking mode needs before it feeds (INF-22): ride out
+        /// an open lid on a floor feed, run the recovery feed while relighting, and
+        /// use the gentle Smoke feed until the fire has caught (INF-29: never a full
+        /// Hold cycle or a continuous Sear feed onto an unlit pot).
+        /// </summary>
+        /// <returns>True if it ran a feed and the mode's own step should be skipped.</returns>
+        async Task<bool> TryRunSafetyFeed()
+        {
+            if (_fireMinder.IsLidOpen)
+            {
+                // Lid open: ride out the temp drop on a maintenance feed and pause the
+                // PID. Skipping the update alone isn't enough: the first update after
+                // the lid closes would integrate the error over the whole lid-open gap
+                // and overfeed. Pause() makes that update re-seed instead, keeping the
+                // integral it had before the lid opened.
+                _pid.Pause();
+                await MaintenanceFeed();
+                return true;
+            }
+
+            if (_fireMinder.IsReigniting)
+            {
+                _pid.Pause();
+                await RecoveryFeed();
+                return true;
+            }
+
+            if (!_fireMinder.IsFireStarted)
+            {
+                _logger.LogDebug("{Mode}: fire not started yet. Running the Smoke feed.", _mode);
+                _pid.Pause();
+                await SmokeFeed();
+                return true;
+            }
+
+            return false;
         }
 
         ///<summary>
@@ -328,7 +487,7 @@ namespace Inferno.Api.Services
                     _preheatMonitor.Update(
                         _rtdArray.GrillTemp, _setPoint,
                         _mode.IsCookingMode(), _fireMinder.IsFireHealthy);
-                    await Task.Delay(TimeSpan.FromSeconds(1), _lifetimeCts.Token);
+                    await Delay(TimeSpan.FromSeconds(1), _lifetimeCts.Token);
                 }
                 catch (OperationCanceledException)
                 {
@@ -337,40 +496,23 @@ namespace Inferno.Api.Services
                 catch (Exception ex)
                 {
                     _logger.LogError(ex, "Preheat loop exception.");
+                    try { await Delay(TimeSpan.FromSeconds(1), _lifetimeCts.Token); }
+                    catch (OperationCanceledException) { break; }
                 }
             }
         }
 
         ///<summary>
-        /// Releases pellets at a pre-determined rate for 
+        /// Releases pellets at a pre-determined rate for
         /// low-temperature cooking with lots of smoke.
         ///</summary>
-        private async Task Smoke()
+        private Task Smoke() => SmokeFeed();
+
+        private async Task SmokeFeed()
         {
-            if (_fireMinder.IsLidOpen)
-            {
-                // Lid open: ride out the temp drop on a maintenance feed. The PID
-                // doesn't run here; it's paused (by ModeLoop, or by Hold when Hold
-                // diverts here) so its next update re-seeds instead of integrating
-                // across the gap.
-                await MaintenanceFeed();
-                return;
-            }
-
-            if (_fireMinder.IsReigniting)
-            {
-                await RecoveryFeed();
-                return;
-            }
-
             _blower.On();
-
-            TimeSpan waitTime = TimeSpan.FromSeconds(45 + (10 * PValue));
-            await RunAuger(TimeSpan.FromSeconds(15), waitTime);
-            if (_cts.IsCancellationRequested)
-            {
-                _logger.LogDebug("Smoke mode cancelled.");
-            }
+            TimeSpan waitTime = SmokerTuning.SmokeWaitBase + (SmokerTuning.SmokeWaitPerP * PValue);
+            await RunAuger(SmokerTuning.SmokeAugerOn, waitTime);
         }
 
         ///<summary>
@@ -378,36 +520,10 @@ namespace Inferno.Api.Services
         ///</summary>
         private async Task Hold()
         {
-            if (_fireMinder.IsLidOpen)
-            {
-                // Lid open: ride out the temp drop on a maintenance feed and pause the
-                // PID. Skipping the update alone isn't enough: the first update after
-                // the lid closes would integrate the error over the whole lid-open gap
-                // and overfeed. Pause() makes that update re-seed instead, keeping the
-                // integral it had before the lid opened.
-                _pid.Pause();
-                await MaintenanceFeed();
-                return;
-            }
-
-            if (_fireMinder.IsReigniting)
-            {
-                _pid.Pause();
-                await RecoveryFeed();
-                return;
-            }
-
             _blower.On();
 
-            if (_igniter.IsOn && !_fireMinder.IsFireStarted)
-            {
-               _logger.LogDebug("Hold: Igniter is on during startup. Diverting to Smoke mode.");
-               _pid.Pause();
-               await Smoke();
-               return;
-            }
-
-            if (_setPoint == _maxSetPoint && _rtdArray.GrillTemp < _setPoint)
+            if (_setPoint == SmokerTuning.MaxSetPoint &&
+                _rtdArray.GrillTemp < _setPoint - SmokerTuning.MaxSetPointPidMargin)
             {
                 _logger.LogDebug("Hold: Max setting. Skipping the PID, running the auger continuously.");
                 _pid.Pause();
@@ -422,11 +538,11 @@ namespace Inferno.Api.Services
             }
 
             double grillTemp = _rtdArray.GrillTemp;
-            double u = _pid.GetControlVariable(grillTemp).Clamp(_uMin, _uMax);
+            double u = _pid.GetControlVariable(grillTemp).Clamp(SmokerTuning.MinDuty, SmokerTuning.MaxDuty);
             if(double.IsNaN(u))
             {
-                _logger.LogWarning("Hold: PID returned NaN. Falling back to minimum duty {UMin}.", _uMin);
-                u = _uMin;
+                _logger.LogWarning("Hold: PID returned NaN. Falling back to minimum duty {UMin}.", SmokerTuning.MinDuty);
+                u = SmokerTuning.MinDuty;
             }
 
             var terms = _pid.LastTerms;
@@ -442,56 +558,69 @@ namespace Inferno.Api.Services
                 U = terms.U,
                 Duty = u,
             };
-            
-            TimeSpan runTime = u * _holdCycle;
-            if (runTime == _holdCycle)
+
+            TimeSpan runTime = u * SmokerTuning.HoldCycle;
+            if (runTime >= SmokerTuning.HoldCycle)
             {
                 await RunAuger();
             }
             else
             {
                 // Run a certain amount of time
-                await RunAuger(runTime, _holdCycle - runTime);
+                await RunAuger(runTime, SmokerTuning.HoldCycle - runTime);
             }
         }
 
-        private async Task RunAuger(TimeSpan RunTime, TimeSpan WaitTime)
+        /// <summary>
+        /// Runs the auger for <paramref name="runTime"/>, then rests for
+        /// <paramref name="waitTime"/>. The auger is off when this returns, however
+        /// it returns: a cancelled cycle used to leave it running (INF-1).
+        /// </summary>
+        private async Task RunAuger(TimeSpan runTime, TimeSpan waitTime)
         {
+            var token = _cts.Token;
             _logger.LogTrace("Auger running for {RunSeconds:F0}s, waiting {WaitSeconds:F0}s.",
-                RunTime.TotalSeconds, WaitTime.TotalSeconds);
-            // Run the auger
+                runTime.TotalSeconds, waitTime.TotalSeconds);
             _auger.On();
             try
             {
-                await Task.Delay(RunTime, _cts.Token);
+                await Delay(runTime, token);
             }
-            catch (TaskCanceledException)
+            catch (OperationCanceledException)
             {
                 _logger.LogTrace("Cancelled while auger running.");
                 return;
             }
+            finally
+            {
+                _auger.Off();
+            }
 
-            _auger.Off();
             try
             {
-                await Task.Delay(WaitTime, _cts.Token);
+                await Delay(waitTime, token);
             }
-            catch (TaskCanceledException)
+            catch (OperationCanceledException)
             {
                 _logger.LogTrace("Cancelled while auger waiting.");
             }
         }
 
+        /// <summary>
+        /// One full Hold cycle of continuous feed. Back-to-back continuous cycles
+        /// leave the auger on between them; a cancelled one turns it off.
+        /// </summary>
         private async Task RunAuger()
         {
-            // Run the entire runtime unless we hear otherwise
+            var token = _cts.Token;
             _auger.On();
             try
             {
-                await Task.Delay(_holdCycle, _cts.Token);
+                await Delay(SmokerTuning.HoldCycle, token);
             }
-            catch (TaskCanceledException)
+            catch (OperationCanceledException)
             {
+                _auger.Off();
                 _logger.LogTrace("Continuous auger run cancelled.");
             }
         }
@@ -506,7 +635,7 @@ namespace Inferno.Api.Services
         {
             _blower.On();
             _logger.LogDebug("Recovery feed: aggressive auger to rebuild the fire.");
-            await RunAuger(_recoveryFeedRunTime, _recoveryFeedWaitTime);
+            await RunAuger(SmokerTuning.RecoveryFeedOn, SmokerTuning.RecoveryFeedOff);
         }
 
         ///<summary>
@@ -518,7 +647,7 @@ namespace Inferno.Api.Services
         {
             _blower.On();
             _logger.LogDebug("Maintenance feed: lid open, sustaining the fire.");
-            await RunAuger(_maintenanceFeedRunTime, _maintenanceFeedWaitTime);
+            await RunAuger(SmokerTuning.MaintenanceFeedOn, SmokerTuning.MaintenanceFeedOff);
         }
 
         ///<summary>
@@ -526,80 +655,83 @@ namespace Inferno.Api.Services
         ///</summary>
         private async Task Sear()
         {
-            if (_fireMinder.IsLidOpen)
-            {
-                // Lid open: ride out the temp drop on a maintenance feed. The PID
-                // doesn't run here; it's paused (by ModeLoop, or by Hold when Hold
-                // diverts here) so its next update re-seeds instead of integrating
-                // across the gap.
-                await MaintenanceFeed();
-                return;
-            }
-
-            if (_fireMinder.IsReigniting)
-            {
-                await RecoveryFeed();
-                return;
-            }
-
-            // Combustion air for the main sear path. The maintenance/recovery feeds
-            // above turn the blower on themselves; every other mode enables it before
-            // feeding, and Sear must too — otherwise a Sear entered from a cold blower
-            // (e.g. straight after Ready with a still-warm firepot) would feed the
+            // Combustion air for the main sear path. Sear entered from a cold blower
+            // (e.g. straight after Ready with a still-warm firepot) must not feed the
             // auger with no air, smoldering fuel in the tube.
             _blower.On();
 
-            if (_igniter.IsOn && !_fireMinder.IsFireStarted)
-            {
-               _logger.LogDebug("Sear: Igniter is on during startup. Diverting to Smoke mode.");
-               await Smoke();
-               return;
-            }
-
-            int establishTemp = _fireMinder.InitialIgnitionTemp + _searEstablishMargin;
+            int establishTemp = _fireMinder.InitialIgnitionTemp + SmokerTuning.SearEstablishMargin;
             if (_rtdArray.GrillTemp < establishTemp)
             {
                 _logger.LogDebug("Sear: Grill temp {GrillTemp} below establish temp {EstablishTemp} (ignition {IgnitionTemp} + {Margin}). Diverting to Smoke to establish fire.",
-                    _rtdArray.GrillTemp, establishTemp, _fireMinder.InitialIgnitionTemp, _searEstablishMargin);
-                await Smoke();
+                    _rtdArray.GrillTemp, establishTemp, _fireMinder.InitialIgnitionTemp, SmokerTuning.SearEstablishMargin);
+                await SmokeFeed();
                 return;
             }
 
-            if (_rtdArray.GrillTemp < _maxGrillTemp)
+            if (_rtdArray.GrillTemp < SmokerTuning.SearMaxGrillTemp)
             {
                 await RunAuger();
             }
             else
             {
                 _logger.LogDebug("Sear: Over max grill temp. Running minimum auger time.");
-                var runTime = _holdCycle * _uMin;
-                await RunAuger(runTime, _holdCycle - runTime);
+                var runTime = SmokerTuning.HoldCycle * SmokerTuning.MinDuty;
+                await RunAuger(runTime, SmokerTuning.HoldCycle - runTime);
             }
         }
 
         ///<summary>
-        /// Turns off everything except for the blower to allow the fire to go out.
+        /// Turns off everything except the blower so the fire burns out. Ends in Ready
+        /// once the minimum time has passed AND the grill is cool (INF-6); a grill
+        /// that's still hot at the maximum goes to Error.
         ///</summary>
         private async Task Shutdown()
         {
             _auger.Off();
             _blower.On();
             _igniter.Off();
-            try
+
+            TimeSpan inMode = TimeInMode;
+            if (inMode >= SmokerTuning.ShutdownMinimum)
             {
-                if (_timeProvider.GetElapsedTime(_lastModeChangeTimestamp) < _shutdownBlowerTimeout)
-                {
-                    await Task.Delay(TimeSpan.FromSeconds(1), _cts.Token);
-                }
-                else
+                bool cool;
+                lock (_stateLock) { cool = IsCoolEnoughForReady(); }
+                if (cool)
                 {
                     SetMode(SmokerMode.Ready);
+                    return;
+                }
+                if (inMode >= SmokerTuning.ShutdownMaximum)
+                {
+                    _logger.LogError("Grill still {Grill}F after {Minutes:F0} minutes of shutdown.",
+                        _rtdArray.GrillTemp, inMode.TotalMinutes);
+                    SetError(FaultReason.CooldownTimeout);
+                    return;
                 }
             }
-            catch (TaskCanceledException)
+
+            await IdleTick();
+        }
+
+        ///<summary>
+        /// Error: no fuel, no spark, blower on while the grill is hot. Unlike
+        /// Shutdown it never clears itself: someone has to see the fault and select
+        /// Ready (allowed once the grill is cool) (INF-7).
+        ///</summary>
+        private async Task ErrorStep()
+        {
+            _auger.Off();
+            _igniter.Off();
+
+            bool runBlower;
+            lock (_stateLock)
             {
-                _logger.LogTrace("Shutdown mode cancelled.");
+                runBlower = TimeInMode < SmokerTuning.ShutdownMinimum || !IsCoolEnoughForReady();
             }
+            if (runBlower) _blower.On(); else _blower.Off();
+
+            await IdleTick();
         }
 
         ///<summary>
@@ -608,14 +740,48 @@ namespace Inferno.Api.Services
         private async Task Ready()
         {
             _auger.Off();
-            _blower.Off();
             _igniter.Off();
 
+            if (_startupCheckPending)
+            {
+                // Just started. If we came back from a crash, restart or deploy on a
+                // lit firepot, go straight to Shutdown so the blower keeps clearing
+                // it, instead of sitting in Ready with the blower off (INF-5).
+                double grill = _rtdArray.GrillTemp;
+                if (!double.IsNaN(grill))
+                {
+                    _startupCheckPending = false;
+                    if (grill >= SmokerTuning.HotGrillTemp)
+                    {
+                        _logger.LogWarning("Started on a hot grill ({Grill}F). Entering Shutdown to keep the blower running.", grill);
+                        SetMode(SmokerMode.Shutdown);
+                        return;
+                    }
+                }
+                else if (_timeProvider.GetElapsedTime(_startedTimestamp) >= StartupCheckTimeout)
+                {
+                    _logger.LogWarning("No valid grill reading {Seconds:F0}s after start; assuming a cold grill.", StartupCheckTimeout.TotalSeconds);
+                    _startupCheckPending = false;
+                }
+                else
+                {
+                    // Leave the blower as it is until we know.
+                    await IdleTick();
+                    return;
+                }
+            }
+
+            _blower.Off();
+            await IdleTick();
+        }
+
+        async Task IdleTick()
+        {
             try
             {
-                await Task.Delay(TimeSpan.FromSeconds(1), _cts.Token);
+                await Delay(TimeSpan.FromSeconds(1), _cts.Token);
             }
-            catch (TaskCanceledException)
+            catch (OperationCanceledException)
             {
             }
         }
@@ -633,17 +799,42 @@ namespace Inferno.Api.Services
             _fireMinder?.Dispose();
             _displayUpdater?.Dispose();
 
-            // Drive the fire to a safe terminal state: cut fuel and ignition. Process
-            // shutdown can't block for the timed Shutdown-mode cooldown (systemd would
-            // SIGKILL us), so this is a hard safe-off — residual heat dissipates on its
-            // own. The blower is released below.
+            // Cut fuel and ignition. Process shutdown can't block for the timed
+            // Shutdown-mode cooldown (systemd would SIGKILL us).
             try { _auger.Off(); } catch { }
             try { _igniter.Off(); } catch { }
 
-            // Release hardware. RelayDevice.Dispose drives the pin off and closes it;
-            // RtdArray stops its read loop and frees the ADC/SPI; Display frees the LCD.
+            // The blower is different: killing it on a lit firepot invites burn-back
+            // into the auger tube and smoke into the hopper (INF-5). If it's running,
+            // or the grill reads hot, leave it running. The GPIO register holds its
+            // state after the process exits, and the next start sees the hot grill and
+            // enters Shutdown, which runs the cool-down properly.
+            bool keepBlower;
+            try
+            {
+                double grill = _rtdArray.GrillTemp;
+                keepBlower = _blower.IsOn || (!double.IsNaN(grill) && grill >= SmokerTuning.HotGrillTemp);
+            }
+            catch
+            {
+                keepBlower = true;
+            }
+
+            if (keepBlower)
+            {
+                try { _blower.On(); } catch { }
+                LeftBlowerRunning = true;
+                _logger.LogWarning("Stopping with the blower left ON (grill {Grill}F, mode {Mode}).", _rtdArray.GrillTemp, _mode);
+            }
+
+            // Release hardware. RelayDevice.Dispose drives the pin off and closes it,
+            // so a blower we're leaving on is not disposed. RtdArray stops its read loop
+            // and frees the ADC/SPI; Display frees the LCD.
             (_auger as IDisposable)?.Dispose();
-            (_blower as IDisposable)?.Dispose();
+            if (!keepBlower)
+            {
+                (_blower as IDisposable)?.Dispose();
+            }
             (_igniter as IDisposable)?.Dispose();
             (_rtdArray as IDisposable)?.Dispose();
             (_display as IDisposable)?.Dispose();

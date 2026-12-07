@@ -21,6 +21,9 @@ namespace Inferno.Api.Devices
         readonly ILogger<Display> _logger;
         DateTime _lastInitAttempt = DateTime.MinValue;
         bool _loggedUnavailable;
+        // What each LCD row shows now, so unchanged rows aren't rewritten. Cleared
+        // whenever the LCD is (re)initialized.
+        readonly string?[] _shown = new string?[4];
 
         // The LCD is a nice-to-have. A missing or dead display must never take the
         // controller down with it, so construction and writes fail soft: while the
@@ -68,6 +71,7 @@ namespace Inferno.Api.Devices
 
         void Teardown()
         {
+            Array.Clear(_shown);
             try { _lcd?.Dispose(); } catch { }
             try { _driver?.Dispose(); } catch { }
             try { _i2c?.Dispose(); } catch { }
@@ -88,37 +92,47 @@ namespace Inferno.Api.Devices
 
         public void DisplayInfo(Temps temps, string mode, string hardwareStatus)
         {
-            var lcd = Lcd();
-            if (lcd is null) return;
+            string grillValue = (temps.GrillTemp == -1) ? "No sensor" : $"{temps.GrillTemp}*F";
+            string probeValue = (temps.ProbeTemp == -1) ? "Unplugged" : $"{temps.ProbeTemp}*F";
 
-            string grillLabel = "Grill";
-            string probeLabel = "Probe";
-            string grillValue = $"{temps.GrillTemp}*F";
-            string probeValue = (temps.ProbeTemp == -1) ? "Unplugged" : $"{temps.ProbeTemp}*F"; 
-
-            lcd.SetCursorPosition(0, 0);
-            lcd.Write(JustifyWithSpaces(grillLabel, probeLabel));
-            lcd.SetCursorPosition(0, 1);
-            lcd.Write(JustifyWithSpaces(grillValue, probeValue));
-            lcd.SetCursorPosition(0, 2);
-            lcd.Write(new string('-', 20));
-            lcd.SetCursorPosition(0, 3);
-            lcd.Write(JustifyWithSpaces(mode, hardwareStatus));
+            Write(JustifyWithSpaces("Grill", "Probe"),
+                  JustifyWithSpaces(grillValue, probeValue),
+                  new string('-', 20),
+                  JustifyWithSpaces(mode, hardwareStatus));
         }
 
         public void DisplayText(string line1 = "", string line2 = "", string line3 = "", string line4 = "")
         {
+            Write(line1.PadRight(20), line2.PadRight(20), line3.PadRight(20), line4.PadRight(20));
+        }
+
+        /// <summary>
+        /// Writes the four lines, skipping lines that haven't changed since the last
+        /// write (each full rewrite is ~250 I2C transactions). A write that throws
+        /// drops the LCD so the 30 s retry in <see cref="Lcd"/> takes over, instead of
+        /// the caller re-initializing it in a tight loop (INF-8).
+        /// </summary>
+        void Write(params string[] lines)
+        {
             var lcd = Lcd();
             if (lcd is null) return;
 
-            lcd.SetCursorPosition(0, 0);
-            lcd.Write(line1.PadRight(20));
-            lcd.SetCursorPosition(0, 1);
-            lcd.Write(line2.PadRight(20));
-            lcd.SetCursorPosition(0, 2);
-            lcd.Write(line3.PadRight(20));
-            lcd.SetCursorPosition(0, 3);
-            lcd.Write(line4.PadRight(20));
+            try
+            {
+                for (int row = 0; row < lines.Length && row < 4; row++)
+                {
+                    if (_shown[row] == lines[row]) continue;
+                    lcd.SetCursorPosition(0, row);
+                    lcd.Write(lines[row]);
+                    _shown[row] = lines[row];
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "LCD write failed; dropping it and retrying every {Seconds}s.", RetryInterval.TotalSeconds);
+                _loggedUnavailable = true;
+                Teardown();
+            }
         }
 
         private string JustifyWithSpaces(string string1, string string2, int maxChars = 20)

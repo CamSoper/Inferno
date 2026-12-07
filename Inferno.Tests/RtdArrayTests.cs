@@ -1,4 +1,7 @@
+using System.Device.Spi;
 using Inferno.Api.Devices;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Time.Testing;
 
 namespace Inferno.Tests;
 
@@ -56,46 +59,147 @@ public class RtdArrayTests
         // Should not throw — result may be NaN/Infinity, handled by validation layer
     }
 
+    private static RtdChannel Channel(FakeTimeProvider? clock = null) =>
+        new("Test", clock ?? new FakeTimeProvider(), NullLogger.Instance);
+
     [Fact]
-    public void EnqueueIfValid_ValidReading_EnqueuesAndResetsCounter()
+    public void Channel_ValidReading_IsAveraged()
     {
-        var queue = new System.Collections.Concurrent.ConcurrentQueue<double>();
-        int invalid = 5;
-
-        RtdArray.EnqueueIfValid(queue, 512, "Test", ref invalid); // ~998Ω, valid
-
-        Assert.Single(queue);
-        Assert.Equal(0, invalid);
+        var ch = Channel();
+        ch.Add(512); // ~998Ω, valid
+        Assert.Equal(1, ch.Count);
+        Assert.False(double.IsNaN(ch.Temperature));
     }
 
     [Fact]
-    public void EnqueueIfValid_BriefInvalidBurst_KeepsStaleData()
+    public void Channel_EmptyReadsNaN()
     {
-        var queue = new System.Collections.Concurrent.ConcurrentQueue<double>();
-        int invalid = 0;
+        Assert.True(double.IsNaN(Channel().Temperature));
+    }
 
+    [Fact]
+    public void Channel_WindowIsBoundedAndRolls()
+    {
+        var ch = Channel();
+        for (int i = 0; i < RtdChannel.WindowSize * 3; i++) ch.Add(512);
+        Assert.Equal(RtdChannel.WindowSize, ch.Count);
+        double cool = ch.Temperature;
+
+        // A full window of a different value replaces the old one entirely.
+        for (int i = 0; i < RtdChannel.WindowSize; i++) ch.Add(480);
+        Assert.NotEqual(cool, ch.Temperature);
+        double expected = Math.Round(RtdArray.RtdTempFahrenheitFromResistance(RtdArray.CalculateResistanceFromAdc(480)), 0);
+        Assert.Equal(expected, ch.Temperature);
+    }
+
+    [Fact]
+    public void Channel_BriefInvalidBurst_KeepsStaleData()
+    {
+        var ch = Channel();
         // A good reading, then a short burst of bad ones (noise) — the good sample
         // is retained so the average rides through the spike.
-        RtdArray.EnqueueIfValid(queue, 512, "Test", ref invalid);
-        for (int i = 0; i < 10; i++)
-            RtdArray.EnqueueIfValid(queue, 0, "Test", ref invalid); // open circuit
-
-        Assert.False(queue.IsEmpty);
+        ch.Add(512);
+        for (int i = 0; i < 10; i++) ch.Add(0); // open circuit
+        Assert.False(double.IsNaN(ch.Temperature));
     }
 
     [Fact]
-    public void EnqueueIfValid_SustainedInvalid_DrainsForUnpluggedDetection()
+    public void Channel_SustainedInvalid_ReadsNaN()
     {
-        var queue = new System.Collections.Concurrent.ConcurrentQueue<double>();
-        int invalid = 0;
-
-        RtdArray.EnqueueIfValid(queue, 512, "Test", ref invalid); // seed a good sample
+        var ch = Channel();
+        ch.Add(512); // seed a good sample
 
         // A sustained run of open-circuit readings = sensor unplugged → drain so the
         // temperature reads NaN (surfaced downstream as "Unplugged").
-        for (int i = 0; i < RtdArray.MaxConsecutiveInvalidReadings; i++)
-            RtdArray.EnqueueIfValid(queue, 0, "Test", ref invalid);
+        for (int i = 0; i < RtdChannel.MaxConsecutiveInvalidReadings; i++) ch.Add(0);
 
-        Assert.True(queue.IsEmpty);
+        Assert.True(double.IsNaN(ch.Temperature));
+    }
+
+    [Fact]
+    public void Channel_Flapping_ReadsNaNUntilSteadyAgain()
+    {
+        // INF-20: a connection that's open most of the time but never long enough in
+        // a row to trip the consecutive check.
+        var ch = Channel();
+        for (int i = 0; i < RtdChannel.FlapBlockSize; i++)
+        {
+            ch.Add(i % 3 == 0 ? 512 : 0); // two of every three reads invalid
+        }
+        Assert.True(ch.IsFlapping);
+        Assert.True(double.IsNaN(ch.Temperature));
+
+        // A whole block of good reads clears it.
+        for (int i = 0; i < RtdChannel.FlapBlockSize; i++) ch.Add(512);
+        Assert.False(ch.IsFlapping);
+        Assert.False(double.IsNaN(ch.Temperature));
+    }
+
+    [Fact]
+    public void Channel_MostlyGood_IsNotFlapping()
+    {
+        var ch = Channel();
+        for (int i = 0; i < RtdChannel.FlapBlockSize * 2; i++)
+        {
+            ch.Add(i % 4 == 0 ? 0 : 512); // a quarter invalid: noisy but usable
+        }
+        Assert.False(ch.IsFlapping);
+        Assert.False(double.IsNaN(ch.Temperature));
+    }
+
+    [Fact]
+    public void Channel_TracksHowLongTheRawCodeHasBeenUnchanged()
+    {
+        var clock = new FakeTimeProvider();
+        var ch = Channel(clock);
+        ch.Add(512);
+        clock.Advance(TimeSpan.FromMinutes(3));
+        ch.Add(512);
+        Assert.Equal(TimeSpan.FromMinutes(3), ch.UnchangedFor);
+        ch.Add(513);
+        Assert.Equal(TimeSpan.Zero, ch.UnchangedFor);
+    }
+
+    /// <summary>An SPI device that answers like an MCP3008 at mid-scale until told to fail.</summary>
+    private sealed class FakeSpi : SpiDevice
+    {
+        public bool Fail;
+        public override SpiConnectionSettings ConnectionSettings { get; } = new(0, 0);
+        public override void TransferFullDuplex(ReadOnlySpan<byte> writeBuffer, Span<byte> readBuffer)
+        {
+            if (Fail) throw new IOException("SPI gone");
+            // 10-bit result 512: the MCP3008 returns it in the low bits of the last two bytes.
+            readBuffer.Clear();
+            readBuffer[readBuffer.Length - 2] = 0x02;
+            readBuffer[readBuffer.Length - 1] = 0x00;
+        }
+        public override byte ReadByte() => throw new NotSupportedException();
+        public override void Read(Span<byte> buffer) => throw new NotSupportedException();
+        public override void WriteByte(byte value) => throw new NotSupportedException();
+        public override void Write(ReadOnlySpan<byte> buffer) => throw new NotSupportedException();
+    }
+
+    [Fact]
+    public void DeadAdc_ClearsTheLastGoodReading()
+    {
+        // INF-3: a dead SPI bus used to leave the last good average in place
+        // forever, so Hold kept feeding against a frozen number.
+        var spi = new FakeSpi();
+        using var rtd = new RtdArray(spi, timeProvider: new FakeTimeProvider(), autoStart: false);
+        for (int i = 0; i < 10; i++) Assert.True(rtd.ReadOnce());
+        Assert.False(double.IsNaN(rtd.GrillTemp));
+
+        spi.Fail = true;
+        for (int i = 0; i < RtdArray.AdcFailuresBeforeClear - 1; i++) Assert.False(rtd.ReadOnce());
+        Assert.False(double.IsNaN(rtd.GrillTemp)); // a blip rides through
+
+        Assert.False(rtd.ReadOnce());
+        Assert.True(double.IsNaN(rtd.GrillTemp));
+        Assert.True(double.IsNaN(rtd.ProbeTemp));
+
+        // And it comes back when the ADC does.
+        spi.Fail = false;
+        Assert.True(rtd.ReadOnce());
+        Assert.False(double.IsNaN(rtd.GrillTemp));
     }
 }
