@@ -387,7 +387,7 @@ namespace Inferno.Mqtt.Services
         private async Task ProcessCommand(MqttApplicationMessageReceivedEventArgs args)
         {
             var topic = args.ApplicationMessage.Topic;
-            var payload = Encoding.UTF8.GetString(args.ApplicationMessage.Payload ?? Array.Empty<byte>());
+            var payload = Encoding.UTF8.GetString(args.ApplicationMessage.PayloadSegment);
 
             if (!IsLiveCommand(args.ApplicationMessage))
             {
@@ -420,7 +420,7 @@ namespace Inferno.Mqtt.Services
         /// count when they're sent live. Empty payloads are our own retained-clears.
         /// </summary>
         internal static bool IsLiveCommand(MqttApplicationMessage message) =>
-            !message.Retain && message.Payload is { Length: > 0 };
+            !message.Retain && message.PayloadSegment.Count > 0;
 
         private Task DispatchCommandAsync(string topic, string payload)
         {

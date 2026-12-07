@@ -3,20 +3,36 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore: ['**/*.md', '**/*.mp4', '**/*.png', '**/*.jpg', 'docs/**']
   pull_request:
     branches: [main]
+    paths-ignore: ['**/*.md', '**/*.mp4', '**/*.png', '**/*.jpg', 'docs/**']
+  # deploy.yml calls this so a tag only deploys code that passes.
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup .NET
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          dotnet-version: '8.0.x'
+          # 10 for the app, 8 for Inferno.Deploy (it stays on net8.0 because the
+          # Pulumi Deployments runner image ships .NET 8).
+          dotnet-version: |
+            10.0.x
+            8.0.x
 
       - name: Restore dependencies
         run: dotnet restore
@@ -24,5 +40,14 @@ jobs:
       - name: Build
         run: dotnet build --no-restore --configuration Release
 
-      - name: Test
-        run: dotnet test --no-build --configuration Release --verbosity normal
+      - name: Test with coverage
+        run: >
+          dotnet test Inferno.Tests --no-build --configuration Release
+          --collect:"XPlat Code Coverage" --results-directory coverage
+          -- DataCollectionRunSettings.DataCollector.Configuration.Format=cobertura
+
+      # Coverage ratchet (INF-26): fail if line coverage of the fire-control code
+      # (Inferno.Api) drops below the floor. Raise the floor as tests are added;
+      # never lower it to get a build green.
+      - name: Coverage floor
+        run: python3 .github/scripts/coverage_floor.py coverage Inferno.Api 70

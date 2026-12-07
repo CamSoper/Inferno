@@ -51,7 +51,7 @@ namespace Inferno.Api.Devices
                         backlightPin: 3,
                         backlightBrightness: 0.1f,
                         readWritePin: 1,
-                        controller: new GpioController(PinNumberingScheme.Logical, _driver));
+                        controller: new GpioController(_driver));
                 if (_loggedUnavailable)
                 {
                     _logger.LogWarning("LCD is back.");

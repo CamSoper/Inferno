@@ -5,7 +5,7 @@ using Inferno.Api.Services;
 using Inferno.Api.Devices;
 using Inferno.Common.Interfaces;
 
-GpioController _gpio = new GpioController(PinNumberingScheme.Logical, new RaspberryPi3Driver());
+GpioController _gpio = new GpioController(new RaspberryPi3Driver());
 
 SpiConnectionSettings _spiConnSettings = new SpiConnectionSettings(0, 0)
 {
@@ -33,7 +33,7 @@ builder.Services.AddSingleton<ISmoker>(sp =>
                       new Blower(_gpio, 21, loggerFactory.CreateLogger<Blower>()),
                       new Igniter(_gpio, 23, loggerFactory.CreateLogger<Igniter>()),
                       new RtdArray(_spi, loggerFactory.CreateLogger<RtdArray>(), timeProvider),
-                      new Display(loggerFactory.CreateLogger<Display>()),
+                      new Inferno.Api.Devices.Display(loggerFactory.CreateLogger<Inferno.Api.Devices.Display>()),
                       loggerFactory,
                       timeProvider);
 });

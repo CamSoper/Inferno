@@ -1,21 +1,41 @@
 name: Deploy
 
+# A v* tag deploys that tag's commit to the Pi, but only after the tests pass on
+# it (INF-18). The Pulumi deployment itself waits for the smoker to be idle
+# before restarting the API (Inferno.Deploy's deploy guard).
 on:
   push:
     tags:
       - 'v*'
 
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
 jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
   deploy:
+    needs: test
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - name: Trigger Pulumi deployment
+      - name: Trigger Pulumi deployment of the tagged commit
+        env:
+          PULUMI_ACCESS_TOKEN: ${{ secrets.PULUMI_ACCESS_TOKEN }}
+          PULUMI_ORG: ${{ vars.PULUMI_ORG }}
+          SHA: ${{ github.sha }}
         run: |
+          # inheritSettings keeps the stack's repo, credentials and pre-run
+          # commands; the commit override pins the deployment to this tag
+          # instead of whatever branch the stack settings name.
+          body=$(printf '{"inheritSettings":true,"operation":"update","sourceContext":{"git":{"commit":"%s"}}}' "$SHA")
           curl -fsSL -X POST \
-            -H "Authorization: token ${{ secrets.PULUMI_ACCESS_TOKEN }}" \
+            -H "Authorization: token ${PULUMI_ACCESS_TOKEN}" \
             -H "Content-Type: application/json" \
-            -d '{
-              "inheritSettings": true,
-              "operation": "update"
-            }' \
-            "https://api.pulumi.com/api/stacks/${{ vars.PULUMI_ORG }}/inferno-deploy/main/deployments"
+            -d "$body" \
+            "https://api.pulumi.com/api/stacks/${PULUMI_ORG}/inferno-deploy/main/deployments"
