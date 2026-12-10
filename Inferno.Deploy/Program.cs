@@ -177,6 +177,26 @@ return await Deployment.RunAsync(() =>
         Triggers = new[] { targetId, sdHardeningScript },
     }, new CustomResourceOptions { DependsOn = { configureSshEnv } });
 
+    // Step 0d2: Sync the clock to the house NTP server (cturra/ntp on Server), with
+    // the public pool as a fallback when Server is down. Same server the cameras,
+    // NVR, router and the other Pis use, so log timestamps line up across the house.
+    // Set ntpServer to "" in ESC to leave timesyncd on the OS default.
+    var ntpServer = config.Get("ntpServer") ?? "192.168.15.10";
+    var timesyncdConf = $"[Time]\nNTP={ntpServer}\nFallbackNTP=0.debian.pool.ntp.org 1.debian.pool.ntp.org time.cloudflare.com\n";
+    if (ntpServer != "")
+    {
+        new RemoteCommand("house-ntp", new Pulumi.Command.Remote.CommandArgs
+        {
+            Connection = conn,
+            Create =
+                "sudo mkdir -p /etc/systemd/timesyncd.conf.d && " +
+                $"printf '{timesyncdConf}' | sudo tee /etc/systemd/timesyncd.conf.d/10-house-ntp.conf > /dev/null && " +
+                "sudo systemctl restart systemd-timesyncd && echo \"timesyncd -> $(grep ^NTP= /etc/systemd/timesyncd.conf.d/10-house-ntp.conf)\"",
+            Delete = "sudo rm -f /etc/systemd/timesyncd.conf.d/10-house-ntp.conf && sudo systemctl restart systemd-timesyncd || true",
+            Triggers = new[] { targetId, timesyncdConf },
+        }, new CustomResourceOptions { DependsOn = { configureSshEnv } });
+    }
+
     // Step 0e: The unprivileged service user, with only the hardware groups it
     // needs (INF-28), and the app root the deploy user writes releases into.
     var serviceUserScript =
