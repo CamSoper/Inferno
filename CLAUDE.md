@@ -28,7 +28,7 @@ A `v*` tag runs `.github/workflows/deploy.yml`: the test suite, then a Pulumi De
 - installs .NET to `/opt/dotnet` (checksum-verified) and publishes framework-dependent `linux-arm64` builds (`piRuntime` config);
 - runs the apps as the unprivileged `inferno` user (groups gpio/spi/i2c/video) under systemd sandboxing; MQTT credentials live in `/etc/inferno/mqtt.env` (0600), not in the unit;
 - copies each build to `/opt/inferno/releases/<svc>-<hash>` and swaps the `/opt/inferno/<svc>` symlink atomically, keeping the previous release for rollback;
-- writes `gpio=21,22,23=op,dh` to `config.txt` so the relays boot OFF before .NET starts, plus SD-card hardening (no swap, `noatime`, tmpfs `/tmp`, persistent journal).
+- writes `gpio=21,22,23=op,dh` to `config.txt` so the relays boot OFF before .NET starts, plus SD-card hardening (no swap, `noatime`, tmpfs `/tmp`, persistent journal), and points timesyncd at the house NTP server (`ntpServer`, default `192.168.15.10`; public pool as fallback).
 
 **Don't deploy mid-cook.** The API restart waits while `/api/mode` reports Smoke, Hold, Sear, Shutdown or Error, polling every 30 s for up to `deployGuardMaxWaitMinutes` (default 60), then **fails** the deployment rather than cutting off a cook. A stopped API skips the wait; a running one that misses 3 polls in a row is treated as wedged and restarted (safe: a restart on a hot grill goes to Shutdown). Unit files are written by that same step, after the guard, so a new unit never goes live under the old build. Bump `deployToken` in the ESC environment to force a full reprovision (a fresh SD card).
 
