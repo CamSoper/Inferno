@@ -7,7 +7,7 @@ Wood pellet smoker powered by .NET 8 and Raspberry Pi 3.
 
 ## How it feeds the fire
 
-[![Watch on YouTube: how Inferno feeds the fire](docs/media/how-inferno-feeds-the-fire.jpg)](YOUTUBE_URL)
+[![Watch on YouTube: how Inferno feeds the fire](docs/media/how-inferno-feeds-the-fire.jpg)](https://youtu.be/5kpliJU6tfE)
 
 A 5-minute narrated explainer on YouTube (click the image to watch; it has captions and chapters). It covers how the auger feeds pellets to the fire, the factory Traeger controller's fixed on/off timer, the PID loop Inferno uses in Hold mode, and the guard rails around it.
 
