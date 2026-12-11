@@ -56,15 +56,28 @@ namespace Inferno.Mqtt.Services
     {
         public const string BootDir = "/boot/firmware";
 
-        private readonly Func<bool> _apiOk;
+        /// <summary>The firmware driver's copy of get_throttled: a plain file read, no process spawn (INF-24).</summary>
+        public const string ThrottledSysfsPath = "/sys/devices/platform/soc/soc:firmware/get_throttled";
 
-        public HealthMonitor(Func<bool> apiOk)
+        private readonly Func<bool> _apiOk;
+        private readonly TimeProvider _time;
+        private DateTimeOffset? _bootTime;
+
+        public HealthMonitor(Func<bool> apiOk, TimeProvider? time = null)
         {
             _apiOk = apiOk;
+            _time = time ?? TimeProvider.System;
         }
 
         public ThrottleState? ReadThrottle()
         {
+            // Sysfs first: this runs every 2 s, and spawning vcgencmd that often was
+            // ~43k processes a day on a Pi with a marginal PSU.
+            var sysfs = TryRead(ThrottledSysfsPath);
+            if (sysfs is not null && ParseThrottledSysfs(sysfs) is { } fromSysfs)
+            {
+                return fromSysfs;
+            }
             var output = RunCommand("vcgencmd", "get_throttled");
             return output is null ? null : ParseThrottled(output);
         }
@@ -73,7 +86,19 @@ namespace Inferno.Mqtt.Services
         {
             throttle ??= ReadThrottle();
             var uptime = ReadUptimeSeconds();
-            var now = DateTimeOffset.Now;
+            var now = _time.GetLocalNow();
+            // Boot time is a constant: work it out once, to the second, so HA's
+            // recorder doesn't store a "new" value every 30 s (INF-23). Re-derived
+            // only if the wall clock was still wrong the first time (no RTC: NTP
+            // can move it by years after boot) and has since jumped.
+            if (uptime is not null)
+            {
+                var derived = TruncateToSecond(now.AddSeconds(-uptime.Value));
+                if (_bootTime is null || Math.Abs((derived - _bootTime.Value).TotalMinutes) > 5)
+                {
+                    _bootTime = derived;
+                }
+            }
 
             bool spi = File.Exists("/dev/spidev0.0");
             bool i2c = File.Exists("/dev/i2c-1");
@@ -90,7 +115,7 @@ namespace Inferno.Mqtt.Services
             {
                 Timestamp = now,
                 UptimeSeconds = uptime,
-                BootTime = uptime is null ? null : now.AddSeconds(-uptime.Value),
+                BootTime = uptime is null ? null : _bootTime,
                 ThrottledRaw = throttle is null ? null : $"0x{throttle.Raw:x}",
                 UndervoltageNow = throttle?.UndervoltageNow,
                 UndervoltageSinceBoot = throttle?.UndervoltageSinceBoot,
@@ -112,6 +137,19 @@ namespace Inferno.Mqtt.Services
         }
 
         // ---- Parsers (internal for tests) ----
+
+        internal static DateTimeOffset TruncateToSecond(DateTimeOffset t) =>
+            new(t.Ticks - t.Ticks % TimeSpan.TicksPerSecond, t.Offset);
+
+        /// <summary>Parses the sysfs form: bare hex, e.g. "50005".</summary>
+        internal static ThrottleState? ParseThrottledSysfs(string text)
+        {
+            var hex = text.Trim();
+            if (hex.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) hex = hex[2..];
+            return hex.Length > 0 && int.TryParse(hex, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var raw)
+                ? new ThrottleState(raw)
+                : null;
+        }
 
         /// <summary>Parses "throttled=0x50005".</summary>
         internal static ThrottleState? ParseThrottled(string output)
@@ -182,7 +220,8 @@ namespace Inferno.Mqtt.Services
         private static double? ReadCpuTempC()
         {
             var text = TryRead("/sys/class/thermal/thermal_zone0/temp");
-            return int.TryParse(text?.Trim(), out var milli) ? Math.Round(milli / 1000.0, 1) : null;
+            // Whole degrees: tenths only churn HA's recorder (INF-23).
+            return int.TryParse(text?.Trim(), out var milli) ? Math.Round(milli / 1000.0) : null;
         }
 
         private static double? ReadLoad1m()
@@ -198,7 +237,8 @@ namespace Inferno.Mqtt.Services
             var line = text?.Split('\n').FirstOrDefault(l => l.StartsWith("MemAvailable:"));
             if (line is null) return null;
             var kb = line.Split(' ', StringSplitOptions.RemoveEmptyEntries)[1];
-            return long.TryParse(kb, out var k) ? k / 1024 : null;
+            // Nearest 10 MB (INF-23).
+            return long.TryParse(kb, out var k) ? (long)Math.Round(k / 1024.0 / 10) * 10 : null;
         }
 
         private static double? ReadDiskFreePct()

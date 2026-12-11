@@ -1,5 +1,5 @@
 # Inferno
-Wood pellet smoker powered by .NET 8 and Raspberry Pi 3.
+Wood pellet smoker powered by .NET 10 and Raspberry Pi 3.
 
 * See the [photo album](https://1drv.ms/u/s!Ag9fVAifJI6dsrwlhf-iGDwD4qkaxw?e=BbMc6f)!
 * See it [featured on an episode of On .NET](https://www.youtube.com/watch?v=4kJGRuXZ4kg)! This is a short overview and discussion.
@@ -17,7 +17,7 @@ This is the core functionality. It exposes all functionality as a web API. I run
 
 ## Inferno.Cli
 
-A command-line interface for the API.
+A command-line interface for the API, run on the Pi over SSH (the API only listens on localhost).
 
 ## Inferno.Common
 

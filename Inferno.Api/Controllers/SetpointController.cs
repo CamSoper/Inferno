@@ -1,4 +1,5 @@
 ﻿using Inferno.Common.Interfaces;
+using Inferno.Common.Tuning;
 using Microsoft.AspNetCore.Mvc;
 
 namespace Inferno.Api.Controllers
@@ -26,6 +27,12 @@ namespace Inferno.Api.Controllers
         [HttpPost]
         public ActionResult Post([FromBody] int value)
         {
+            // Out of range used to be clamped silently with a 202, so a typo looked
+            // like it worked (INF-27). Say no instead.
+            if (value < SmokerTuning.MinSetPoint || value > SmokerTuning.MaxSetPoint)
+            {
+                return BadRequest($"Setpoint must be between {SmokerTuning.MinSetPoint} and {SmokerTuning.MaxSetPoint}.");
+            }
             _smoker.SetPoint = value;
             return Accepted();
         }

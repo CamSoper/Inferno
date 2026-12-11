@@ -17,5 +17,7 @@ namespace Inferno.Common.Models
         public DateTime CurrentTime { get; set; }
         /// <summary>Last PID decision while in Hold; null outside a PID-driven hold.</summary>
         public PidState? Pid { get; set; }
+        /// <summary>Why the smoker is in Error ("None" otherwise). A <see cref="FaultReason"/> name.</summary>
+        public string Fault { get; set; } = nameof(FaultReason.None);
     }
 }
