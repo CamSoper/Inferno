@@ -45,10 +45,10 @@ with all of these rules:
 | Claim | Value |
 |---|---|
 | `aud` | `urn:pulumi:org:CamSoper-org` |
-| `sub` | `repo:CamSoper*/inferno*` |
-| `repository` | `CamSoper/inferno` |
-| `job_workflow_ref` | `CamSoper/inferno/.github/workflows/deploy.yml@refs/tags/v*` |
-| `workflow_ref` | `CamSoper/inferno/.github/workflows/deploy.yml@refs/tags/v*` |
+| `sub` | `repo:CamSoper*/Inferno*` |
+| `repository` | `CamSoper/Inferno` |
+| `job_workflow_ref` | `CamSoper/Inferno/.github/workflows/deploy.yml@refs/tags/v*` |
+| `workflow_ref` | `CamSoper/Inferno/.github/workflows/deploy.yml@refs/tags/v*` |
 | `ref` | `refs/tags/v*` |
 
 The tag rules are the pin: a branch run, a dispatch or a PR gets nothing. Never give the workflow a `workflow_call` or `pull_request_target` trigger. Until the policy exists, the job falls back to the old
