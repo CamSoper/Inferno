@@ -31,6 +31,31 @@ Service that polls Inferno.Api, relaying commands and statuses to/from an MQTT b
 
 Pulumi infrastructure-as-code project for deploying to the Pi.
 
+### Deploy credentials
+
+Pushing a `v*` tag runs `.github/workflows/deploy.yml`, which asks Pulumi Deployments for an `update` of `inferno-deploy/main`.
+The deploy steps get their Pulumi token by OIDC
+(`.github/scripts/pulumi-oidc-token.sh`), not from a stored secret: any workflow
+pushed on any branch could read a repo secret before a merge. One-time setup in
+Pulumi Cloud (CamSoper-org admin), on the org's GitHub OIDC issuer (URL
+`https://token.actions.githubusercontent.com`; Settings, Access management, OIDC
+issuers): an **Allow** policy, token type **Personal**, scope `user:CamSoper`,
+with all of these rules:
+
+| Claim | Value |
+|---|---|
+| `aud` | `urn:pulumi:org:CamSoper-org` |
+| `sub` | `repo:CamSoper*/inferno*` |
+| `repository` | `CamSoper/inferno` |
+| `job_workflow_ref` | `CamSoper/inferno/.github/workflows/deploy.yml@refs/tags/v*` |
+| `workflow_ref` | `CamSoper/inferno/.github/workflows/deploy.yml@refs/tags/v*` |
+| `ref` | `refs/tags/v*` |
+
+The tag rules are the pin: a branch run, a dispatch or a PR gets nothing. Never give the workflow a `workflow_call` or `pull_request_target` trigger. Until the policy exists, the job falls back to the old
+`PULUMI_ACCESS_TOKEN` repo secret with a warning. Once a deploy logs "Got a
+Pulumi token by OIDC", delete that secret and revoke its Pulumi token; from then
+on a refused exchange fails the job.
+
 ## Inferno.Tests
 
 xUnit test project for core logic (PID, RTD, fire monitoring, preheat detection, etc.).
