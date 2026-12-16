@@ -8,6 +8,7 @@ on:
     tags:
       - 'v*'
 
+# Only the deploy job gets more.
 permissions:
   contents: read
 
@@ -22,11 +23,29 @@ jobs:
   deploy:
     needs: test
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
+    # id-token is the Pulumi credential (OIDC, .github/scripts/pulumi-oidc-token.sh).
+    # Pulumi only honours it for this file run from a v* tag (README, "Deploy
+    # credentials"). Never add a workflow_call or pull_request_target trigger here.
+    permissions:
+      contents: read
+      id-token: write
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Test pulumi-oidc-token.sh
+        run: bash .github/scripts/test-pulumi-oidc-token.sh
+
+      - name: Get a Pulumi token (OIDC)
+        env:
+          # Migration fallback only: empty once the repo secret is deleted.
+          FALLBACK_TOKEN: ${{ secrets.PULUMI_ACCESS_TOKEN }}
+          PULUMI_ORG: ${{ vars.PULUMI_ORG }}
+          PULUMI_TOKEN_TTL: '900'
+        run: .github/scripts/pulumi-oidc-token.sh
+
       - name: Trigger Pulumi deployment of the tagged commit
         env:
-          PULUMI_ACCESS_TOKEN: ${{ secrets.PULUMI_ACCESS_TOKEN }}
           PULUMI_ORG: ${{ vars.PULUMI_ORG }}
           SHA: ${{ github.sha }}
         run: |
@@ -35,7 +54,7 @@ jobs:
           # instead of whatever branch the stack settings name.
           body=$(printf '{"inheritSettings":true,"operation":"update","sourceContext":{"git":{"commit":"%s"}}}' "$SHA")
           curl -fsSL -X POST \
-            -H "Authorization: token ${PULUMI_ACCESS_TOKEN}" \
+            -H "Authorization: token $PULUMI_ACCESS_TOKEN" \
             -H "Content-Type: application/json" \
             -d "$body" \
-            "https://api.pulumi.com/api/stacks/${PULUMI_ORG}/inferno-deploy/main/deployments"
+            "https://api.pulumi.com/api/stacks/${PULUMI_ORG:-CamSoper-org}/inferno-deploy/main/deployments"

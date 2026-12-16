@@ -7,9 +7,9 @@ Wood pellet smoker powered by .NET 10 and Raspberry Pi 3.
 
 ## How it feeds the fire
 
-[![Animated explainer: how Inferno feeds the fire](docs/media/how-inferno-feeds-the-fire.jpg)](https://github.com/CamSoper/Inferno/raw/main/docs/media/how-inferno-feeds-the-fire.mp4)
+[![Watch on YouTube: how Inferno feeds the fire](docs/media/how-inferno-feeds-the-fire.jpg)](https://youtu.be/5kpliJU6tfE)
 
-A 2½-minute animated explainer (click the image to watch). It covers how the auger feeds pellets to the fire, the factory Traeger controller's fixed on/off cycles, and the PID loop Inferno uses in Hold mode.
+A 5-minute narrated explainer on YouTube (click the image to watch; it has captions and chapters). It covers how the auger feeds pellets to the fire, the factory Traeger controller's fixed on/off timer, the PID loop Inferno uses in Hold mode, and the guard rails around it.
 
 ## Inferno.Api
 
@@ -30,6 +30,31 @@ Service that polls Inferno.Api, relaying commands and statuses to/from an MQTT b
 ## Inferno.Deploy
 
 Pulumi infrastructure-as-code project for deploying to the Pi.
+
+### Deploy credentials
+
+Pushing a `v*` tag runs `.github/workflows/deploy.yml`, which asks Pulumi Deployments for an `update` of `inferno-deploy/main`.
+The deploy steps get their Pulumi token by OIDC
+(`.github/scripts/pulumi-oidc-token.sh`), not from a stored secret: any workflow
+pushed on any branch could read a repo secret before a merge. One-time setup in
+Pulumi Cloud (CamSoper-org admin), on the org's GitHub OIDC issuer (URL
+`https://token.actions.githubusercontent.com`; Settings, Access management, OIDC
+issuers): an **Allow** policy, token type **Personal**, scope `user:CamSoper`,
+with all of these rules:
+
+| Claim | Value |
+|---|---|
+| `aud` | `urn:pulumi:org:CamSoper-org` |
+| `sub` | `repo:CamSoper*/Inferno*` |
+| `repository` | `CamSoper/Inferno` |
+| `job_workflow_ref` | `CamSoper/Inferno/.github/workflows/deploy.yml@refs/tags/v*` |
+| `workflow_ref` | `CamSoper/Inferno/.github/workflows/deploy.yml@refs/tags/v*` |
+| `ref` | `refs/tags/v*` |
+
+The tag rules are the pin: a branch run, a dispatch or a PR gets nothing. Never give the workflow a `workflow_call` or `pull_request_target` trigger. Until the policy exists, the job falls back to the old
+`PULUMI_ACCESS_TOKEN` repo secret with a warning. Once a deploy logs "Got a
+Pulumi token by OIDC", delete that secret and revoke its Pulumi token; from then
+on a refused exchange fails the job.
 
 ## Inferno.Tests
 
