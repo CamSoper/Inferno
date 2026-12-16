@@ -8,7 +8,7 @@ public class SmokerPidTests
     [Fact]
     public void LastTerms_SumToReturnedU()
     {
-        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider();
+        var time = new FakeTimeProvider();
         var pid = new SmokerPid(60.0, 180.0, 45.0, time);
         pid.SetPoint = 225;
 
@@ -34,10 +34,11 @@ public class SmokerPidTests
     [Fact]
     public void GetControlVariable_BelowSetPoint_ReturnsPositive()
     {
-        var pid = new SmokerPid(60.0, 180.0, 45.0);
+        var time = new FakeTimeProvider();
+        var pid = new SmokerPid(60.0, 180.0, 45.0, time);
         pid.SetPoint = 225;
         pid.GetControlVariable(225);
-        Thread.Sleep(100);
+        time.Advance(TimeSpan.FromMilliseconds(100));
 
         double u = pid.GetControlVariable(200);
         Assert.True(u > 0, $"Expected positive control variable when below setpoint, got {u}");
@@ -46,10 +47,11 @@ public class SmokerPidTests
     [Fact]
     public void GetControlVariable_AboveSetPoint_ReturnsNegative()
     {
-        var pid = new SmokerPid(60.0, 180.0, 45.0);
+        var time = new FakeTimeProvider();
+        var pid = new SmokerPid(60.0, 180.0, 45.0, time);
         pid.SetPoint = 225;
         pid.GetControlVariable(225);
-        Thread.Sleep(100);
+        time.Advance(TimeSpan.FromMilliseconds(100));
 
         double u = pid.GetControlVariable(250);
         Assert.True(u < 0, $"Expected negative control variable when above setpoint, got {u}");
@@ -58,10 +60,11 @@ public class SmokerPidTests
     [Fact]
     public void GetControlVariable_AtSetPoint_ReturnsNearZero()
     {
-        var pid = new SmokerPid(60.0, 180.0, 45.0);
+        var time = new FakeTimeProvider();
+        var pid = new SmokerPid(60.0, 180.0, 45.0, time);
         pid.SetPoint = 225;
         pid.GetControlVariable(225);
-        Thread.Sleep(100);
+        time.Advance(TimeSpan.FromMilliseconds(100));
 
         double u = pid.GetControlVariable(225);
         Assert.InRange(u, -0.1, 0.1);
@@ -79,14 +82,15 @@ public class SmokerPidTests
     [Fact]
     public void GetControlVariable_NaN_DoesNotCorruptState()
     {
-        var pid = new SmokerPid(60.0, 180.0, 45.0);
+        var time = new FakeTimeProvider();
+        var pid = new SmokerPid(60.0, 180.0, 45.0, time);
         pid.SetPoint = 225;
         pid.GetControlVariable(225);
-        Thread.Sleep(100);
+        time.Advance(TimeSpan.FromMilliseconds(100));
 
         // Inject NaN — should not corrupt internal state
         pid.GetControlVariable(double.NaN);
-        Thread.Sleep(100);
+        time.Advance(TimeSpan.FromMilliseconds(100));
 
         // Next valid call should still behave reasonably
         double u = pid.GetControlVariable(200);
@@ -98,7 +102,8 @@ public class SmokerPidTests
     [Fact]
     public void GetControlVariable_TwoCallsSameInstant_ReturnsFinite()
     {
-        var pid = new SmokerPid(60.0, 180.0, 45.0);
+        // A frozen clock makes "same instant" exact instead of merely likely.
+        var pid = new SmokerPid(60.0, 180.0, 45.0, new FakeTimeProvider());
         pid.SetPoint = 225;
 
         // Back-to-back calls with effectively zero elapsed time must not divide by

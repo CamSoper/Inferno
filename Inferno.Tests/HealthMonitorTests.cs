@@ -106,3 +106,33 @@ namespace Inferno.Tests
         }
     }
 }
+
+namespace Inferno.Tests
+{
+    public class HealthMonitorSysfsTests
+    {
+        [Theory]
+        [InlineData("50005\n", 0x50005)]
+        [InlineData("0", 0)]
+        [InlineData("0x80008", 0x80008)]
+        public void ParseThrottledSysfs_BareHex(string input, int expected)
+        {
+            Assert.Equal(expected, HealthMonitor.ParseThrottledSysfs(input)!.Raw);
+        }
+
+        [Theory]
+        [InlineData("")]
+        [InlineData("nope")]
+        public void ParseThrottledSysfs_GarbageIsNull(string input)
+        {
+            Assert.Null(HealthMonitor.ParseThrottledSysfs(input));
+        }
+
+        [Fact]
+        public void TruncateToSecond_DropsFraction()
+        {
+            var t = new DateTimeOffset(2026, 12, 6, 10, 0, 5, 678, TimeSpan.FromHours(-6));
+            Assert.Equal(new DateTimeOffset(2026, 12, 6, 10, 0, 5, TimeSpan.FromHours(-6)), HealthMonitor.TruncateToSecond(t));
+        }
+    }
+}

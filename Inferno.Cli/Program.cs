@@ -12,6 +12,19 @@ namespace Inferno.Cli
         
         static async Task Main(string[] args)
         {
+            // Dispose on every path, including an exception from the API call (#17).
+            try
+            {
+                await Run(args);
+            }
+            finally
+            {
+                _smokerProxy.Dispose();
+            }
+        }
+
+        static async Task Run(string[] args)
+        {
             if(args == null || args.Length < 1)
             {
                 PrintHelp();
@@ -98,8 +111,6 @@ namespace Inferno.Cli
                     }
                     break;
             }
-
-            _smokerProxy.Dispose();
         }
 
         static void PrintHelp()

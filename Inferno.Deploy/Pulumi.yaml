@@ -9,9 +9,12 @@ config:
   piUser:
     description: SSH user on the Pi
     default: pi
-  remotePath:
-    description: Base path on the Pi for deployed services
-    default: ~/inferno
+  piRuntime:
+    description: .NET runtime identifier of the Pi's OS (linux-arm64 for 64-bit Raspberry Pi OS, linux-arm for 32-bit)
+    default: linux-arm64
+  deployGuardMaxWaitMinutes:
+    description: How long a deploy waits for a cook or cool-down to finish before failing instead of restarting the API
+    default: 60
   deployToken:
     description: Bump to any new value to force a full reprovision of the Pi (e.g. after rebuilding the host under the same name)
     default: ""

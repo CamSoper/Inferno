@@ -5,6 +5,15 @@ using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Inferno.Api.Pid
 {
+    /// <summary>
+    /// PID controller in the standard (ISA) form, tuned with a proportional band and
+    /// integral/derivative times instead of three independent gains:
+    /// Kp = -1/PB, Ki = Kp/Ti, Kd = Kp*Td. Kp is negative because error is
+    /// grill minus setpoint: a grill below setpoint has to give a positive u (more
+    /// fuel). Ti and Td stay in seconds, so they read as time constants of the grill
+    /// rather than as raw gains.
+    /// </summary>
+    /// <see cref="https://en.wikipedia.org/wiki/PID_controller#Standard_versus_parallel_(ideal)_form"/>
     public class SmokerPid
     {
         double _PB;
