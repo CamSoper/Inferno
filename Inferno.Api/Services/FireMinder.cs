@@ -219,7 +219,11 @@ namespace Inferno.Api.Services
             if (!cooking)
             {
                 // Nothing to mind outside a cook. Clear the per-cook watchdogs so the
-                // next cook starts them fresh.
+                // next cook starts them fresh, and drop any fire-health alarm: once the
+                // cook is over (Shutdown, Error, Ready) there's no fire to recover, so
+                // "Fire Problem" shouldn't stay on until the next cook starts (#9).
+                _fireCheck = false;
+                _belowCheckSince = null;
                 _lidMonitor.Reset();
                 _invalidGrillTicks = 0;
                 _cookingSince = null;

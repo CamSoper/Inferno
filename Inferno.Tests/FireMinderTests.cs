@@ -788,4 +788,21 @@ public class FireMinderTests
         Assert.Equal(SmokerMode.Shutdown, smoker.Mode);
         Assert.False(igniter.IsOn);
     }
+
+    [Theory]
+    [InlineData(SmokerMode.Shutdown)]
+    [InlineData(SmokerMode.Ready)]
+    public void LeavingTheCook_ClearsTheFireHealthAlarm(SmokerMode mode)
+    {
+        // #9: the alarm used to stay up through Shutdown until the next cook.
+        var (fm, smoker, _, clock) = EstablishedFire();
+        TripRecovery(fm, smoker, clock);
+        Assert.False(fm.IsFireHealthy);
+
+        smoker.Mode = mode;
+        fm.Tick();
+
+        Assert.True(fm.IsFireHealthy);
+        Assert.False(fm.IsReigniting);
+    }
 }
