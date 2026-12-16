@@ -11,9 +11,9 @@
 // The services themselves don't run as pi: they run as the unprivileged
 // `inferno` user this program creates (INF-28).
 //
-// The deploy also enables the I2C + SPI interfaces and pins the relay GPIOs off in
-// config.txt, so a fresh Pi needs ONE reboot after the first deploy for the /dev
-// nodes and the boot-time pin state to take effect.
+// The deploy also enables the I2C + SPI interfaces, pins the relay GPIOs off and turns
+// off the on-board Wi-Fi in config.txt, so a fresh Pi needs ONE reboot after the first
+// deploy for all of that to take effect. Have the USB Wi-Fi adapter plugged in first.
 //
 // Layout on the Pi:
 //   /opt/dotnet                      .NET runtime (hash-checked download)
@@ -151,6 +151,29 @@ return await Deployment.RunAsync(() =>
         Create = enableInterfacesScript,
         Triggers = new[] { targetId, enableInterfacesScript },
     }, new CustomResourceOptions { DependsOn = { configureSshEnv } });
+
+    // Step 0b2: USB Wi-Fi only. The on-board radio gets a poor signal in the box under
+    // the smoker and drops QoS-marked packets (SSH freezes right after login). With both
+    // radios up, NetworkManager picks either one, so turn the on-board one off in firmware.
+    // Nothing is tied to the dongle's MAC: it lives outdoors, and a spare must just work.
+    // Fails if no USB Wi-Fi is present, so a reboot can't leave the Pi without a network.
+    // After enable-interfaces because both edit config.txt.
+    var usbWifiOnlyScript =
+        "set -e; usb=; " +
+        "for n in /sys/class/net/*; do " +
+        "if [ -e \"$n/phy80211\" ]; then case \"$(readlink -f \"$n/device\")\" in */usb*) usb=${n##*/};; esac; fi; done; " +
+        "if [ -z \"$usb\" ]; then echo 'no USB Wi-Fi adapter found: plug one in and deploy again' >&2; exit 1; fi; " +
+        "CFG=/boot/firmware/config.txt; [ -f \"$CFG\" ] || CFG=/boot/config.txt; " +
+        "if ! grep -qxF 'dtoverlay=disable-wifi' \"$CFG\"; then " +
+        "printf '\\n[all]\\n# Inferno: USB Wi-Fi only, on-board radio off\\ndtoverlay=disable-wifi\\n' | sudo tee -a \"$CFG\" > /dev/null; " +
+        "echo \"on-board Wi-Fi disabled, USB adapter is $usb -- REBOOT to apply\"; " +
+        "else echo \"on-board Wi-Fi already disabled, USB adapter is $usb\"; fi";
+    var usbWifiOnly = new RemoteCommand("usb-wifi-only", new Pulumi.Command.Remote.CommandArgs
+    {
+        Connection = conn,
+        Create = usbWifiOnlyScript,
+        Triggers = new[] { targetId, usbWifiOnlyScript },
+    }, new CustomResourceOptions { DependsOn = { enableInterfaces } });
 
     // Step 0c: Keep the journal across reboots, capped so it can't eat the SD card.
     // Without this the logs live in /run and every brownout reboot wipes the
