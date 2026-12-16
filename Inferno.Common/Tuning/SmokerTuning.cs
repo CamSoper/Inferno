@@ -89,8 +89,18 @@ namespace Inferno.Common.Tuning
 
         /// <summary>Igniter give-up time with no temperature progress.</summary>
         public static readonly TimeSpan IgniterNoProgressTimeout = TimeSpan.FromMinutes(10);
-        /// <summary>Hard cap on one igniter attempt, progress or not.</summary>
+        /// <summary>Hard cap on one igniter attempt, progress or not (see the cold-start extension).</summary>
         public static readonly TimeSpan IgniterMaxOnTime = TimeSpan.FromMinutes(20);
+        /// <summary>
+        /// A first light that begins below this grill temp gets extra igniter time:
+        /// <see cref="ColdStartExtraPerDegree"/> for each degree below it, up to
+        /// <see cref="ColdStartExtraMax"/>. A 43 F start took 17 of the 20 minutes.
+        /// </summary>
+        public const int ColdStartTemp = 50;
+        public static readonly TimeSpan ColdStartExtraPerDegree = TimeSpan.FromSeconds(30);
+        public static readonly TimeSpan ColdStartExtraMax = TimeSpan.FromMinutes(15);
+        /// <summary>The extra time only lasts while the grill has averaged at least this climb since lighting.</summary>
+        public const double ColdStartMinClimbFPerMinute = 2.0;
         /// <summary>Recovery give-up time with no temperature progress.</summary>
         public static readonly TimeSpan FireNoProgressTimeout = TimeSpan.FromMinutes(10);
         /// <summary>A grill rise smaller than this doesn't count as progress.</summary>
@@ -101,6 +111,12 @@ namespace Inferno.Common.Tuning
         /// </summary>
         public static readonly TimeSpan RecoveryClimbGrace = TimeSpan.FromMinutes(5);
         public const double RecoveryMinClimbFPerMinute = 1.0;
+        /// <summary>
+        /// Between the fire catching and the grill first passing the fire-check temp,
+        /// falling this far from its high point means the fire is dying. Normal wobble
+        /// on a cold start is about 10 F.
+        /// </summary>
+        public const double ClimbFadeF = 25.0;
         /// <summary>Most relights in one cook; one more is an Error.</summary>
         public const int MaxReignitionsPerCook = 3;
         /// <summary>The grill must stay below the fire-check temp this long before recovery starts.</summary>
