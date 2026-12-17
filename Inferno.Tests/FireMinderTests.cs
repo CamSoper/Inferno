@@ -776,6 +776,164 @@ public class FireMinderTests
         Assert.NotEqual(SmokerMode.Error, smoker.Mode);
     }
 
+    // ---- The climb: fire caught, grill not yet at the fire-check temp ----
+
+    /// <summary>Lights a cold grill in Hold at 225 and lets it catch at 156F (check temp is 187).</summary>
+    private static (FireMinder fm, FakeSmoker smoker, FakeRelay igniter, FakeRelay auger, FakeTimeProvider clock) JustCaughtFire(
+        SmokerMode mode = SmokerMode.Hold, int setPoint = 225)
+    {
+        var smoker = new FakeSmoker { Mode = mode, SetPoint = setPoint };
+        var igniter = new FakeRelay();
+        var auger = new FakeRelay();
+        var clock = new FakeTimeProvider();
+        var fm = new FireMinder(smoker, igniter, clock, autoStart: false, auger: auger);
+        fm.ResetFireStatus();
+        SetGrill(smoker, 75);
+        fm.Tick();
+        SetGrill(smoker, 156);
+        fm.Tick();
+        Assert.True(fm.IsFireStarted);
+        Assert.False(igniter.IsOn);
+        return (fm, smoker, igniter, auger, clock);
+    }
+
+    /// <summary>Moves the grill to a temperature a little each second, ticking as it goes.</summary>
+    private static void Ramp(FireMinder fm, FakeSmoker smoker, FakeTimeProvider clock, double to, double perSecond = 0.2)
+    {
+        double temp = smoker.Temps.GrillTemp;
+        while (Math.Abs(temp - to) > 0.001)
+        {
+            temp = temp < to ? Math.Min(to, temp + perSecond) : Math.Max(to, temp - perSecond);
+            clock.Advance(TimeSpan.FromSeconds(1));
+            SetGrill(smoker, temp);
+            fm.Tick();
+        }
+    }
+
+    [Fact]
+    public void Climb_NormalColdStart_DoesNotRelight()
+    {
+        // The Dec 16 2026 test cook: caught at 156F, wobbled to 150F when the full
+        // feed started, then climbed. It sat below 187F for minutes; that's normal.
+        var (fm, smoker, igniter, _, clock) = JustCaughtFire();
+        Ramp(fm, smoker, clock, 150);
+        Assert.True(fm.IsFireHealthy);
+        clock.Advance(TimeSpan.FromMinutes(1));
+        fm.Tick();
+        Ramp(fm, smoker, clock, 200);
+        Assert.True(fm.IsFireHealthy);
+        Assert.False(igniter.IsOn);
+        Assert.Equal(0, fm.Reignitions);
+    }
+
+    [Fact]
+    public void Climb_FireDies_RelightsAndRecovers()
+    {
+        var (fm, smoker, igniter, _, clock) = JustCaughtFire();
+        Ramp(fm, smoker, clock, 128); // 28F under its high point
+        clock.Advance(SmokerTuning.FireCheckDebounce);
+        fm.Tick();
+        Assert.True(fm.IsReigniting);
+        Assert.Equal(1, fm.Reignitions);
+
+        // Healthy again once it's back where it was, not only at 187F.
+        Ramp(fm, smoker, clock, 157);
+        Assert.True(fm.IsFireHealthy);
+        Assert.False(igniter.IsOn);
+        Assert.NotEqual(SmokerMode.Error, smoker.Mode);
+    }
+
+    [Fact]
+    public void Climb_FireDiesAndWontRelight_Errors()
+    {
+        var (fm, smoker, igniter, _, clock) = JustCaughtFire();
+        Ramp(fm, smoker, clock, 100);
+        Assert.True(fm.IsReigniting);
+        for (int i = 0; i < 10 * 60 && smoker.Mode != SmokerMode.Error; i++)
+        {
+            clock.Advance(TimeSpan.FromSeconds(1));
+            fm.Tick();
+        }
+        Assert.Equal(SmokerMode.Error, smoker.Mode);
+        Assert.Equal(FaultReason.FireOut, smoker.LastFault);
+        Assert.False(igniter.IsOn);
+    }
+
+    [Fact]
+    public void Climb_HighSetPoint_RelightDoesNotHaveToReachTheCheckTemp()
+    {
+        // Sear's check temp is 333F. A relight at 130F that had to get there would
+        // run into the igniter cap with a perfectly good fire.
+        var (fm, smoker, igniter, _, clock) = JustCaughtFire(SmokerMode.Sear, 400);
+        Ramp(fm, smoker, clock, 128);
+        clock.Advance(SmokerTuning.FireCheckDebounce);
+        fm.Tick();
+        Assert.True(igniter.IsOn);
+        Ramp(fm, smoker, clock, 160);
+        Assert.True(fm.IsFireHealthy);
+        Assert.False(igniter.IsOn);
+    }
+
+    [Fact]
+    public void Climb_FullFeedStuckBelowTheCheckTemp_IsARunaway()
+    {
+        // Buried fire: neither fading nor climbing while the auger runs flat out.
+        var (fm, smoker, _, auger, clock) = JustCaughtFire();
+        auger.On();
+        for (int i = 0; i < 16 * 60 && smoker.Mode != SmokerMode.Error; i++)
+        {
+            clock.Advance(TimeSpan.FromSeconds(1));
+            fm.Tick();
+        }
+        Assert.Equal(SmokerMode.Error, smoker.Mode);
+        Assert.Equal(FaultReason.Runaway, smoker.LastFault);
+    }
+
+    // ---- Extra igniter time on a cold start ----
+
+    /// <summary>Climbs steadily from a cold start; returns minutes until it caught or errored.</summary>
+    private static (FakeSmoker smoker, bool started, double minutes) ColdLight(double from, double perMinute)
+    {
+        var smoker = new FakeSmoker { Mode = SmokerMode.Hold, SetPoint = 225 };
+        var igniter = new FakeRelay();
+        var clock = new FakeTimeProvider();
+        var fm = new FireMinder(smoker, igniter, clock, autoStart: false);
+        fm.ResetFireStatus();
+        SetGrill(smoker, from);
+        fm.Tick();
+        int s = 0;
+        while (smoker.Mode != SmokerMode.Error && !fm.IsFireStarted && s < 3600)
+        {
+            s++;
+            clock.Advance(TimeSpan.FromSeconds(1));
+            SetGrill(smoker, from + perMinute * s / 60.0);
+            fm.Tick();
+        }
+        return (smoker, fm.IsFireStarted, s / 60.0);
+    }
+
+    [Fact]
+    public void ColdStart_StillClimbingAt20Minutes_GetsExtraTime()
+    {
+        var (smoker, started, minutes) = ColdLight(from: 20, perMinute: 5); // catches at 26 min
+        Assert.True(started);
+        Assert.True(minutes > 20);
+        Assert.NotEqual(SmokerMode.Error, smoker.Mode);
+    }
+
+    [Theory]
+    [InlineData(60, 4, 20)]    // warm enough: no extension
+    [InlineData(20, 1.5, 20)]  // cold, but barely climbing: no extension
+    [InlineData(40, 3, 25)]    // 10F cold = 5 extra minutes
+    [InlineData(-20, 3, 35)]   // the extension is capped at 15 minutes
+    public void ColdStart_IgniterTimeIsStillBounded(double from, double perMinute, double expectedMinutes)
+    {
+        var (smoker, started, minutes) = ColdLight(from, perMinute);
+        Assert.False(started);
+        Assert.Equal(FaultReason.IgniterTimeout, smoker.LastFault);
+        Assert.Equal(expectedMinutes, minutes, 0.1);
+    }
+
     [Fact]
     public void NotCooking_DoesNothing()
     {

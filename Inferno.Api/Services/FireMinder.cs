@@ -45,6 +45,9 @@ namespace Inferno.Api.Services
         long? _belowCheckSince;
         double _recoveryHigh;
         double _ignitionHigh;
+        double _ignitionStartTemp;
+        double _climbHigh;             // highest grill temp since the fire caught, until established
+        double? _climbRecoveryTarget;  // set while relighting a fire that died on the way up
         bool _fireStarted;
         int _ignitionTemp;
         int _reignitions;
@@ -126,6 +129,9 @@ namespace Inferno.Api.Services
                 _belowCheckSince = null;
                 _recoveryHigh = 0;
                 _ignitionHigh = 0;
+                _ignitionStartTemp = 0;
+                _climbHigh = 0;
+                _climbRecoveryTarget = null;
                 _invalidGrillTicks = 0;
                 _reignitions = 0;
                 _cookingSince = null;
@@ -196,6 +202,29 @@ namespace Inferno.Api.Services
             long now = _timeProvider.GetTimestamp();
             _igniterOnTimestamp = now;
             _igniterAttemptTimestamp = now;
+        }
+
+        /// <summary>
+        /// Longest this igniter attempt may run. A first light on a cold day gets extra
+        /// time, as long as the grill has kept climbing; relights never do.
+        /// </summary>
+        TimeSpan IgniterCap(double currentGrill)
+        {
+            double degreesCold = SmokerTuning.ColdStartTemp - _ignitionStartTemp;
+            if (_fireStarted || degreesCold <= 0)
+            {
+                return SmokerTuning.IgniterMaxOnTime;
+            }
+
+            double minutes = _timeProvider.GetElapsedTime(_igniterAttemptTimestamp).TotalMinutes;
+            if (currentGrill - _ignitionStartTemp < minutes * SmokerTuning.ColdStartMinClimbFPerMinute)
+            {
+                return SmokerTuning.IgniterMaxOnTime;
+            }
+
+            TimeSpan extra = degreesCold * SmokerTuning.ColdStartExtraPerDegree;
+            if (extra > SmokerTuning.ColdStartExtraMax) extra = SmokerTuning.ColdStartExtraMax;
+            return SmokerTuning.IgniterMaxOnTime + extra;
         }
 
         /// <summary>
@@ -278,6 +307,7 @@ namespace Inferno.Api.Services
                     IgniterOn();
                     _ignitionTemp = Math.Max(_ignitionTemp, Convert.ToInt32(currentGrill) + 10);
                     _ignitionHigh = currentGrill;
+                    _ignitionStartTemp = currentGrill;
                 }
                 else if (currentGrill > _ignitionHigh + SmokerTuning.ProgressStepF)
                 {
@@ -305,9 +335,10 @@ namespace Inferno.Api.Services
                     Fault(FaultReason.IgniterTimeout, "igniter on {Timeout} with no progress.", SmokerTuning.IgniterNoProgressTimeout);
                     return;
                 }
-                if (_timeProvider.GetElapsedTime(_igniterAttemptTimestamp) > SmokerTuning.IgniterMaxOnTime)
+                TimeSpan igniterCap = IgniterCap(currentGrill);
+                if (_timeProvider.GetElapsedTime(_igniterAttemptTimestamp) > igniterCap)
                 {
-                    Fault(FaultReason.IgniterTimeout, "igniter on longer than the {Cap} cap.", SmokerTuning.IgniterMaxOnTime);
+                    Fault(FaultReason.IgniterTimeout, "igniter on longer than the {Cap} cap.", igniterCap);
                     return;
                 }
             }
@@ -326,11 +357,30 @@ namespace Inferno.Api.Services
             }
 
             bool established = _fireStarted && !_initialIgnition;
-            int checkTemp = GetFireCheckTemp();
+            double checkTemp = GetFireCheckTemp();
 
-            if (!established)
+            if (_fireStarted && !established)
             {
-                // Still in initial startup; nothing to monitor yet.
+                // The fire has caught but the grill hasn't reached the normal check temp
+                // yet, so judge it against its own high point instead. Without this a
+                // fire that died on the way up would be fed flat out with no igniter.
+                if (!_fireCheck)
+                {
+                    _climbHigh = Math.Max(_climbHigh, currentGrill);
+                }
+                checkTemp = Math.Min(checkTemp, _climbHigh - SmokerTuning.ClimbFadeF);
+            }
+
+            if (_fireCheck && _climbRecoveryTarget is double target)
+            {
+                // Relit on the way up: healthy again once it's back where it was, not
+                // at the setpoint's check temp, which can be far above.
+                checkTemp = Math.Min(GetFireCheckTemp(), target);
+            }
+
+            if (!_fireStarted)
+            {
+                // Still lighting; the igniter timeouts above cover this.
             }
             else if (_fireCheck)
             {
@@ -341,6 +391,7 @@ namespace Inferno.Api.Services
                     // The fire is healthy again.
                     _igniter.Off();
                     _fireCheck = false;
+                    _climbRecoveryTarget = null;
                     _belowCheckSince = null;
                 }
                 else
@@ -403,10 +454,12 @@ namespace Inferno.Api.Services
                     _recoveryStartTemp = currentGrill;
                     _recoveryHigh = currentGrill;
                     _runawayWindow.Clear();
+                    _climbRecoveryTarget = established ? null : _climbHigh;
                     if (!_igniter.IsOn)
                     {
                         IgniterOn();
-                        _ignitionTemp = Math.Max(SmokerTuning.HotGrillTemp, checkTemp);
+                        double relitAt = established ? checkTemp : Math.Min(GetFireCheckTemp(), _climbHigh);
+                        _ignitionTemp = Math.Max(SmokerTuning.HotGrillTemp, (int)Math.Ceiling(relitAt));
                     }
                     _logger.LogWarning("Fire faltering at {Grill}F (check {Check}F); relight {Count} of {Max}.",
                         currentGrill, checkTemp, _reignitions, SmokerTuning.MaxReignitionsPerCook);
@@ -418,7 +471,7 @@ namespace Inferno.Api.Services
                 _belowCheckSince = null;
             }
 
-            CheckRunaway(currentGrill, now, established);
+            CheckRunaway(currentGrill, now);
         }
 
         /// <summary>
@@ -477,17 +530,17 @@ namespace Inferno.Api.Services
             Math.Max(setPoint + SmokerTuning.OverSetPointMargin, SmokerTuning.OverSetPointFloor);
 
         /// <summary>
-        /// Plausibility check (INF-2): in Hold, an established fire that's had the
+        /// Plausibility check (INF-2): in Hold, a fire that has caught and had the
         /// auger running nearly flat out for a long stretch must be getting hotter.
         /// If it isn't, either the sensor reads cold while the fire is hot (grease on
         /// the probe) or the firepot is choking on pellets. Both mean stop feeding.
         /// Sear and Hold at the max setpoint feed continuously by design, so they're
         /// exempt; so are recovery and lid-open, which have their own feeds.
         /// </summary>
-        void CheckRunaway(double grill, long now, bool established)
+        void CheckRunaway(double grill, long now)
         {
             if (_auger is null ||
-                !established ||
+                !_fireStarted ||
                 _fireCheck ||
                 _lidMonitor.IsLidOpen ||
                 _smoker.Mode != SmokerMode.Hold ||
