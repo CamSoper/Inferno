@@ -482,6 +482,13 @@ namespace Inferno.Api.Services
                 return true;
             }
 
+            if (_fireMinder.IsFireBuilding)
+            {
+                _pid.Pause();
+                await BuildingFeed();
+                return true;
+            }
+
             if (!_fireMinder.IsFireStarted)
             {
                 _logger.LogDebug("{Mode}: fire not started yet. Running the Smoke feed.", _mode);
@@ -659,6 +666,18 @@ namespace Inferno.Api.Services
         }
 
         ///<summary>
+        /// Feed for a fire that has caught but isn't hot enough for full feed: more than
+        /// the Smoke feed, which can't get a cold grill past about 140F, and well short
+        /// of continuous, which could bury it.
+        ///</summary>
+        private async Task BuildingFeed()
+        {
+            _blower.On();
+            _logger.LogDebug("{Mode}: building feed.", _mode);
+            await RunAuger(SmokerTuning.BuildingFeedOn, SmokerTuning.BuildingFeedOff);
+        }
+
+        ///<summary>
         /// Minimal fire-sustaining feed while riding out a lid-open temperature drop.
         /// Keeps fuel on the fire without over-feeding an open, oxygen-rich firepot.
         /// Never zero — that would starve the fire.
@@ -683,9 +702,9 @@ namespace Inferno.Api.Services
             int establishTemp = _fireMinder.InitialIgnitionTemp + SmokerTuning.SearEstablishMargin;
             if (_rtdArray.GrillTemp < establishTemp)
             {
-                _logger.LogDebug("Sear: Grill temp {GrillTemp} below establish temp {EstablishTemp} (ignition {IgnitionTemp} + {Margin}). Diverting to Smoke to establish fire.",
+                _logger.LogDebug("Sear: Grill temp {GrillTemp} below establish temp {EstablishTemp} (ignition {IgnitionTemp} + {Margin}). Using the building feed to establish the fire.",
                     _rtdArray.GrillTemp, establishTemp, _fireMinder.InitialIgnitionTemp, SmokerTuning.SearEstablishMargin);
-                await SmokeFeed();
+                await BuildingFeed();
                 return;
             }
 

@@ -322,6 +322,85 @@ public class SmokerTests
         Assert.Equal(80, elapsed.TotalSeconds, precision: 0); // Smoke cycle at P=2
     }
 
+    /// <summary>Lights a cold Hold and climbs it, then runs one feed cycle and returns the auger's on time.</summary>
+    private static async Task<double> StartupFeedSeconds(double from, double to, TimeSpan stalledFor = default, SmokerMode mode = SmokerMode.Hold)
+    {
+        using var rig = new Rig(grill: from);
+        Assert.True(rig.Smoker.SetMode(mode));
+        rig.Fire.Tick();
+        Assert.True(rig.Igniter.IsOn);
+        rig.Clock.Advance(TimeSpan.FromMinutes(5));
+        rig.Rtd.GrillTemp = to;
+        rig.Fire.Tick();
+        rig.Clock.Advance(stalledFor);
+        rig.Fire.Tick();
+        Assert.True(rig.Igniter.IsOn);
+        Assert.False(rig.Fire.IsFireStarted);
+        await rig.Step();
+        return rig.Auger.TotalOn.TotalSeconds;
+    }
+
+    [Theory]
+    [InlineData(SmokerMode.Smoke)]
+    [InlineData(SmokerMode.Hold)]
+    [InlineData(SmokerMode.Sear)]
+    public async Task Startup_OnceTheGrillHasClimbed_UsesTheBuildingFeed(SmokerMode mode)
+    {
+        Assert.Equal(7, await StartupFeedSeconds(43, 94, mode: mode), precision: 0);
+    }
+
+    [Fact]
+    public async Task Startup_BeforeTheGrillHasClimbed_StaysOnTheSmokeFeed()
+    {
+        Assert.Equal(15, await StartupFeedSeconds(43, 90), precision: 0);
+    }
+
+    [Fact]
+    public async Task Startup_ClimbStalls_DropsBackToTheSmokeFeed()
+    {
+        // More pellets on a fire that isn't responding would bury it.
+        Assert.Equal(7, await StartupFeedSeconds(43, 120, stalledFor: TimeSpan.FromMinutes(4)), precision: 0);
+        Assert.Equal(15, await StartupFeedSeconds(43, 120, stalledFor: TimeSpan.FromMinutes(6)), precision: 0);
+    }
+
+    [Fact]
+    public void Startup_ClimbResumes_GoesBackToTheBuildingFeed()
+    {
+        using var rig = new Rig(grill: 43);
+        Assert.True(rig.Smoker.SetMode(SmokerMode.Hold));
+        rig.Fire.Tick();
+        rig.Rtd.GrillTemp = 120;
+        rig.Fire.Tick();
+        rig.Clock.Advance(TimeSpan.FromMinutes(6));
+        rig.Fire.Tick();
+        Assert.False(rig.Fire.IsFireBuilding);
+
+        rig.Rtd.GrillTemp = 126;
+        rig.Fire.Tick();
+        Assert.True(rig.Fire.IsFireBuilding);
+
+        rig.Rtd.GrillTemp = 151; // lit: igniter off, normal control takes over
+        rig.Fire.Tick();
+        Assert.True(rig.Fire.IsFireStarted);
+        Assert.False(rig.Fire.IsFireBuilding);
+    }
+
+    [Fact]
+    public async Task Sear_LitButNotEstablished_UsesTheBuildingFeed()
+    {
+        // On the Smoke feed, a Sear on a cold night could sit under its 175F gate for good.
+        using var rig = new Rig(grill: 43);
+        Assert.True(rig.Smoker.SetMode(SmokerMode.Sear));
+        rig.Fire.Tick();
+        rig.Rtd.GrillTemp = 160;
+        rig.Fire.Tick();
+        Assert.True(rig.Fire.IsFireStarted);
+
+        await rig.Step();
+
+        Assert.Equal(7, rig.Auger.TotalOn.TotalSeconds, precision: 0);
+    }
+
     [Fact]
     public async Task Sear_BeforeFireStarts_DoesNotFeedContinuously()
     {
