@@ -45,6 +45,20 @@ namespace Inferno.Common.Tuning
         /// <summary>FireMinder's "is the fire still alive" temperature in Smoke mode.</summary>
         public const int SmokeFireCheckTemp = 140;
 
+        // ---- Startup feed ----
+        /// <summary>
+        /// Startup begins on the Smoke feed (~19% duty at P=2). Once the grill has risen
+        /// this far there's clearly a fire, and it gets the building feed until it
+        /// reaches the lit temperature. On a 40 F night the Smoke feed alone stalled
+        /// around 140 F for ten minutes, just short of the 150 F that unlocks full feed.
+        /// </summary>
+        public const double FireBuildingRiseF = 50.0;
+        /// <summary>No <see cref="ProgressStepF"/> gain in this long drops startup back to the Smoke feed.</summary>
+        public static readonly TimeSpan FireBuildingStall = TimeSpan.FromMinutes(5);
+        /// <summary>Building feed (35% duty): also Sear's feed until its fire is established.</summary>
+        public static readonly TimeSpan BuildingFeedOn = TimeSpan.FromSeconds(7);
+        public static readonly TimeSpan BuildingFeedOff = TimeSpan.FromSeconds(13);
+
         // ---- Sear ----
 
         /// <summary>In Sear, above this grill temp the auger drops to the minimum duty.</summary>

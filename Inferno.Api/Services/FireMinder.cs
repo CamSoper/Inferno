@@ -71,6 +71,25 @@ namespace Inferno.Api.Services
         public bool IsFireHealthy => !_fireCheck;
         public bool IsFireStarted => _fireStarted;
         /// <summary>
+        /// True during the first light once the grill has climbed enough to prove there's
+        /// a fire, and is still climbing. The igniter is still on, so the Smoker can feed
+        /// more than the gentle starting rate. Goes false if the climb stalls, so a weak
+        /// fire isn't buried.
+        /// </summary>
+        public bool IsFireBuilding
+        {
+            get
+            {
+                lock (_sync)
+                {
+                    return !_fireStarted &&
+                        _igniter.IsOn &&
+                        _ignitionHigh - _ignitionStartTemp >= SmokerTuning.FireBuildingRiseF &&
+                        _timeProvider.GetElapsedTime(_igniterOnTimestamp) <= SmokerTuning.FireBuildingStall;
+                }
+            }
+        }
+        /// <summary>
         /// Grill temp (F) at which the fire was first declared started. Anchored to the
         /// initial catch — never raised by recovery relights — so callers can derive a
         /// relative establish threshold from it.
