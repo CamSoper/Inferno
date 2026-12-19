@@ -11,13 +11,35 @@ using MQTTnet.Extensions.ManagedClient;
 
 namespace Inferno.Mqtt.Services
 {
-    /// <summary>Broker settings, from MQTT_BROKER_ADDRESS / MQTT_USERNAME / MQTT_PASSWORD.</summary>
-    public sealed record BridgeOptions(string BrokerAddress, string Username, string Password)
+    /// <summary>
+    /// Broker settings, from MQTT_BROKER_ADDRESS / MQTT_USERNAME / MQTT_PASSWORD, plus
+    /// MQTT_PORT and MQTT_TLS ("true": TLS with the OS's normal certificate checks, so
+    /// the address must be the name on the broker's cert, e.g. mqtt.lan.soper.ninja).
+    /// Without them it's plain MQTT on 1883, as before.
+    /// </summary>
+    public sealed record BridgeOptions(string BrokerAddress, string Username, string Password, int Port = 1883, bool Tls = false)
     {
-        public static BridgeOptions FromEnvironment() => new(
-            Environment.GetEnvironmentVariable("MQTT_BROKER_ADDRESS") ?? "localhost",
-            Environment.GetEnvironmentVariable("MQTT_USERNAME") ?? "",
-            Environment.GetEnvironmentVariable("MQTT_PASSWORD") ?? "");
+        public static BridgeOptions FromEnvironment()
+        {
+            var tls = string.Equals(Environment.GetEnvironmentVariable("MQTT_TLS"), "true", StringComparison.OrdinalIgnoreCase);
+            var port = int.TryParse(Environment.GetEnvironmentVariable("MQTT_PORT"), out var p) && p > 0 ? p : (tls ? 8883 : 1883);
+            return new(
+                Environment.GetEnvironmentVariable("MQTT_BROKER_ADDRESS") ?? "localhost",
+                Environment.GetEnvironmentVariable("MQTT_USERNAME") ?? "",
+                Environment.GetEnvironmentVariable("MQTT_PASSWORD") ?? "",
+                port, tls);
+        }
+
+        /// <summary>The MQTTnet client options these settings describe.</summary>
+        public MqttClientOptionsBuilder ToClientOptions()
+        {
+            var b = new MqttClientOptionsBuilder()
+                .WithTcpServer(BrokerAddress, Port)
+                .WithCredentials(Username, Password);
+            // Default validation: a real cert for this name, from a CA the OS trusts.
+            if (Tls) b = b.WithTlsOptions(o => o.UseTls());
+            return b;
+        }
     }
 
     /// <summary>
@@ -91,7 +113,7 @@ namespace Inferno.Mqtt.Services
             _logger = logger;
             _time = time ?? TimeProvider.System;
 
-            _logger.LogInformation("Broker {Address}, user {User}", _options.BrokerAddress, _options.Username);
+            _logger.LogInformation("Broker {Address}:{Port} ({Transport}), user {User}", _options.BrokerAddress, _options.Port, _options.Tls ? "TLS" : "plain", _options.Username);
 
             _proxy = proxy ?? new SmokerProxy();
             _health = new HealthMonitor(() => IsApiOk, _time);
@@ -118,9 +140,7 @@ namespace Inferno.Mqtt.Services
             var mqttFactory = new MqttFactory();
             _mqttClient = mqttFactory.CreateManagedMqttClient();
 
-            var mqttClientOptions = new MqttClientOptionsBuilder()
-                .WithTcpServer(_options.BrokerAddress)
-                .WithCredentials(_options.Username, _options.Password)
+            var mqttClientOptions = _options.ToClientOptions()
                 // Broker declares us dead after ~1.5x keepalive without traffic.
                 .WithKeepAlivePeriod(TimeSpan.FromSeconds(15))
                 .WithWillTopic(TOPIC_AVAILABILITY)
