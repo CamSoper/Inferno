@@ -37,6 +37,10 @@ return await Deployment.RunAsync(() =>
     var privateKeyPath = config.Get("privateKeyPath") ?? "~/.ssh/id_rsa";
     var mqttBrokerAddress = config.Get("mqttBrokerAddress") ?? "localhost";
     var mqttUsername = config.Get("mqttUsername") ?? "";
+    // MQTT over TLS (LAN HTTPS phase 4, Dec 2026): the bridge connects to this name on
+    // 8883 and checks the broker's Let's Encrypt cert, so it must be the cert's name, not
+    // an IP. "" goes back to plain MQTT on 1883 at mqttBrokerAddress.
+    var mqttTlsHost = config.Get("mqttTlsHost") ?? "mqtt.lan.soper.ninja";
     // Secret: never in plain text in state, logs, or a world-readable unit (INF-15).
     var mqttPassword = config.GetSecret("mqttPassword") ?? Output.CreateSecret("");
     // .NET runtime identifier of the Pi's OS: linux-arm64 for 64-bit Raspberry Pi
@@ -239,7 +243,7 @@ return await Deployment.RunAsync(() =>
     // starts. The content goes over stdin, so it's never on a command line, in a
     // log, or in the unit file (INF-15).
     var mqttEnv = Output.Tuple(mqttPassword, Output.Create(mqttBrokerAddress), Output.Create(mqttUsername))
-        .Apply(t => $"MQTT_BROKER_ADDRESS={Scripts.EnvQuote(t.Item2)}\nMQTT_USERNAME={Scripts.EnvQuote(t.Item3)}\nMQTT_PASSWORD={Scripts.EnvQuote(t.Item1)}\n");
+        .Apply(t => Scripts.MqttEnv(t.Item2, t.Item3, t.Item1, mqttTlsHost));
     var mqttEnvHash = mqttEnv.Apply(Scripts.Sha256);
     var writeMqttEnv = new RemoteCommand("mqtt-env", new Pulumi.Command.Remote.CommandArgs
     {
@@ -459,6 +463,18 @@ static class Scripts
         "DOTNET=$DIR/dotnet; fi; " +
         $"rm -rf ../publish/{svc} && " +
         $"$DOTNET publish ../{project} -c Release -r {rid} --self-contained false -o ../publish/{svc}";
+
+    /// <summary>
+    /// /etc/inferno/mqtt.env: TLS to <paramref name="tlsHost"/>:8883 when it's set,
+    /// otherwise plain MQTT to <paramref name="plainAddress"/> (the bridge's 1883 default).
+    /// </summary>
+    public static string MqttEnv(string plainAddress, string user, string password, string tlsHost)
+    {
+        var tls = !string.IsNullOrWhiteSpace(tlsHost);
+        var env = $"MQTT_BROKER_ADDRESS={EnvQuote(tls ? tlsHost.Trim() : plainAddress)}\n" +
+            $"MQTT_USERNAME={EnvQuote(user)}\nMQTT_PASSWORD={EnvQuote(password)}\n";
+        return tls ? env + "MQTT_PORT=\"8883\"\nMQTT_TLS=\"true\"\n" : env;
+    }
 
     /// <summary>Quotes a value for a systemd EnvironmentFile (double quotes, backslash escapes).</summary>
     public static string EnvQuote(string value)
