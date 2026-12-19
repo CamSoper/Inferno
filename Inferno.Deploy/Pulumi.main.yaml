@@ -1,3 +1,6 @@
 environment:
   - inferno-deploy/main
 config:
+  # The broker cert is *.lan.soper.ninja, and TLS checks the hostname, so this
+  # overrides the IP in the ESC environment.
+  inferno-deploy:mqttBrokerAddress: mqtt.lan.soper.ninja

@@ -36,6 +36,15 @@ return await Deployment.RunAsync(() =>
     var piUser = config.Get("piUser") ?? "pi";
     var privateKeyPath = config.Get("privateKeyPath") ?? "~/.ssh/id_rsa";
     var mqttBrokerAddress = config.Get("mqttBrokerAddress") ?? "localhost";
+    // MQTT over TLS (8883) by default. The bridge checks the broker's cert against
+    // its hostname, so an IP address can't work with TLS: fail the deploy up front
+    // instead of shipping a bridge that can never connect.
+    var mqttTls = config.GetBoolean("mqttTls") ?? true;
+    if (mqttTls && System.Net.IPAddress.TryParse(mqttBrokerAddress, out _))
+    {
+        throw new ArgumentException(
+            $"mqttBrokerAddress '{mqttBrokerAddress}' is an IP, but mqttTls is on: use the broker cert's hostname (mqtt.lan.soper.ninja), or set mqttTls false.");
+    }
     var mqttUsername = config.Get("mqttUsername") ?? "";
     // Secret: never in plain text in state, logs, or a world-readable unit (INF-15).
     var mqttPassword = config.GetSecret("mqttPassword") ?? Output.CreateSecret("");
@@ -239,7 +248,8 @@ return await Deployment.RunAsync(() =>
     // starts. The content goes over stdin, so it's never on a command line, in a
     // log, or in the unit file (INF-15).
     var mqttEnv = Output.Tuple(mqttPassword, Output.Create(mqttBrokerAddress), Output.Create(mqttUsername))
-        .Apply(t => $"MQTT_BROKER_ADDRESS={Scripts.EnvQuote(t.Item2)}\nMQTT_USERNAME={Scripts.EnvQuote(t.Item3)}\nMQTT_PASSWORD={Scripts.EnvQuote(t.Item1)}\n");
+        .Apply(t => $"MQTT_BROKER_ADDRESS={Scripts.EnvQuote(t.Item2)}\nMQTT_USERNAME={Scripts.EnvQuote(t.Item3)}\nMQTT_PASSWORD={Scripts.EnvQuote(t.Item1)}\n" +
+                    $"MQTT_TLS={(mqttTls ? "true" : "false")}\n");
     var mqttEnvHash = mqttEnv.Apply(Scripts.Sha256);
     var writeMqttEnv = new RemoteCommand("mqtt-env", new Pulumi.Command.Remote.CommandArgs
     {

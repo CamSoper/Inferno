@@ -24,6 +24,10 @@ config:
   mqttBrokerAddress:
     description: Hostname or IP of the MQTT broker
     default: localhost
+  mqttTls:
+    type: boolean
+    description: Connect to the broker over TLS on 8883 (needs mqttBrokerAddress to be the cert's hostname, not an IP)
+    default: true
   mqttUsername:
     description: MQTT broker username
     default: ""

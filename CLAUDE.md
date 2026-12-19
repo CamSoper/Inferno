@@ -27,7 +27,7 @@ A `v*` tag runs `.github/workflows/deploy.yml`: the test suite, then a Pulumi De
 
 - writes `dtoverlay=disable-wifi` to `config.txt` so the USB Wi-Fi adapter is the only radio (the on-board one has a poor signal under the smoker). Not tied to a MAC, so any spare adapter works. The deploy fails if no USB Wi-Fi adapter is plugged in;
 - installs .NET to `/opt/dotnet` (checksum-verified) and publishes framework-dependent `linux-arm64` builds (`piRuntime` config);
-- runs the apps as the unprivileged `inferno` user (groups gpio/spi/i2c/video) under systemd sandboxing; MQTT credentials live in `/etc/inferno/mqtt.env` (0600), not in the unit;
+- runs the apps as the unprivileged `inferno` user (groups gpio/spi/i2c/video) under systemd sandboxing; MQTT credentials live in `/etc/inferno/mqtt.env` (0600), not in the unit. The bridge talks to the broker over TLS on 8883 (`mqttTls`, default on) at `mqtt.lan.soper.ninja` (set in `Pulumi.main.yaml`; TLS checks the cert hostname, so an IP fails the deploy);
 - copies each build to `/opt/inferno/releases/<svc>-<hash>` and swaps the `/opt/inferno/<svc>` symlink atomically, keeping the previous release for rollback;
 - writes `gpio=21,22,23=op,dh` to `config.txt` so the relays boot OFF before .NET starts, plus SD-card hardening (no swap, `noatime`, tmpfs `/tmp`, persistent journal), and points timesyncd at the house NTP server (`ntpServer`, default `192.168.15.10`; public pool as fallback).
 
